@@ -10,7 +10,7 @@ TeleVault descarga. NomiFix organiza. Itarsh encuentra.
 
 Primera versión con correcciones de identidad y uso: el catálogo distingue archivos iguales salvo acentos, recupera archivos que reaparecen, no inventa renombrados por tamaño y fecha, permite recorrer todos los resultados y busca en todas las carpetas por defecto.
 
-Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. La suite tiene 70 pruebas.
+Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 1 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. La suite tiene 72 pruebas.
 
 La propuesta técnica completa está en `Documentos/Itarsh_arquitectura_basica_propuesta.docx` y la presentación en `Documentos/Itarsh_presentacion.docx`.
 
@@ -44,7 +44,7 @@ dotnet run --project src/Itarsh.Desktop
 | `src/Itarsh.Infrastructure` | SQLite y FTS5, migraciones, enumeración del sistema de archivos, identidad nativa de Windows y consultas. |
 | `src/Itarsh.Desktop` | Aplicación WPF con MVVM: búsqueda, filtros, paginación, resultados virtualizados y acciones sobre archivos. |
 | `tools/Itarsh.Bench` | Banco de pruebas de catálogo, consultas y paginación, con base temporal aislada. |
-| `tests/Itarsh.Tests` | Pruebas del planificador, del catálogo, de la búsqueda, de las migraciones y de la interfaz (view model). |
+| `tests/Itarsh.Tests` | Pruebas del planificador, del catálogo, de la búsqueda, del esquema y de la interfaz (view model). |
 
 `Itarsh.Worker` (extracción en proceso auxiliar) todavía no existe.
 
@@ -76,7 +76,7 @@ La búsqueda y la identidad usan dos representaciones distintas:
 
 Las raíces usan la misma separación (`path_key`). Dos carpetas que sólo difieren por acentos no se confunden.
 
-La migración 3 agrega las claves de ruta, recalcula las filas existentes y reemplaza los índices únicos sin borrar datos. La migración 2 reconstruye el índice FTS de las filas ya catalogadas. La migración 4 reemplaza el índice de nombres por `(name_folded, id)` para que la primera página sin texto se resuelva en orden de índice.
+La base nueva se crea como **versión 1 compacta**: `id` y `root_id` son BLOB de 16 bytes, las fechas son ticks UTC en `INTEGER`, y el FTS usa contenido externo (`content = 'files'`) con triggers que usan el comando `'delete'` para actualizar el índice. Se conserva `relative_path_key` para la identidad de ruta; no se depende de una collation personalizada. Una base creada por las versiones previas de esta etapa no se migra: se rechaza con un mensaje para eliminarla, ya que no existían catálogos reales.
 
 ### Renombrados y movimientos
 
@@ -94,7 +94,7 @@ La identidad se captura con `GetFileInformationByHandleEx(FileIdInfo)` (128 bits
 
 ### Búsqueda e índice
 
-SQLite usa FTS5 con tokenizador `trigram` (`Migrations/002_search_fts.sql`). Si el SQLite en uso no incluye ese módulo, la migración se omite y la búsqueda cae a `LIKE` sobre las columnas plegadas; el catálogo sigue funcionando.
+SQLite usa FTS5 con tokenizador `trigram` definido en `Migrations/001_core.sql`, con contenido externo. El proveedor SQLite incluido lo soporta; si faltara, la creación del esquema falla en lugar de iniciar sin índice. El código de búsqueda conserva una salida por `LIKE` para bases donde el índice no esté disponible.
 
 Los términos de tres letras o más se resuelven con FTS. Los de una o dos letras no pueden resolverse con trigram y se aplican como `LIKE` **sobre las filas que ya filtró FTS** cuando la consulta combina términos largos y cortos. Una consulta compuesta únicamente por términos de una o dos letras todavía recorre la tabla; es el único caso que queda fuera del índice y el banco de pruebas lo mide aparte.
 
@@ -119,17 +119,17 @@ Medición de referencia en esta máquina (Windows, NTFS, .NET 10, 100 000 archiv
 
 | Métrica | Resultado |
 | --- | --- |
-| Inserción por lotes | 15,9 s |
-| Base completa | 94,8 MB |
+| Inserción por lotes | 15,6 s |
+| Base completa | 63,1 MB |
 | Índice FTS trigram (aprox.) | 14,9 MB |
 | Primera página sin texto, p95 | 0,9 ms |
-| Fragmento de nombre, p95 | 92 ms |
+| Fragmento de nombre, p95 | 85 ms |
 | Fragmento de ruta, p95 | 20 ms |
-| Consulta mixta larga + corta, p95 | 82 ms |
-| Sólo término de 1-2 letras, p95 | 67 ms |
-| Paginación por cursor | 0,7 ms por página |
+| Consulta mixta larga + corta, p95 | 92 ms |
+| Sólo término de 1-2 letras, p95 | 59 ms |
+| Paginación por cursor | 0,5 ms por página |
 
-La base creció unos 4 MB frente a la medición anterior por el índice `(name_folded, id)` que hace instantánea la primera página. Es un intercambio explícito entre tamaño y latencia; el esquema todavía guarda GUID como texto y fechas como texto, así que hay margen para compactarlo. Son mediciones preliminares, no una garantía: los nombres sintéticos son más uniformes que una colección real y el hardware de cada equipo cambia el resultado. El banco existe para comparar cambios y, más adelante, motores.
+La versión compacta redujo la base de 94,8 MB a 63,1 MB cada 100 000 archivos, manteniendo las latencias. Son mediciones preliminares, no una garantía: los nombres sintéticos son más uniformes que una colección real y el hardware de cada equipo cambia el resultado. El banco existe para comparar cambios y, más adelante, motores.
 
 ## Limitaciones conocidas
 
@@ -142,18 +142,17 @@ La base creció unos 4 MB frente a la medición anterior por el índice `(name_f
 - Los cambios de contenido se detectan por tamaño y fecha; no se calculan hashes de la colección.
 - Una búsqueda compuesta sólo por términos de una o dos letras todavía recorre la tabla.
 - No hay un botón para cancelar un escaneo desde la interfaz; al cerrar la aplicación se conservan los lotes ya confirmados.
-- El esquema guarda GUID y fechas como texto y repite la ruta en tres columnas; la base ocupa alrededor de 950 bytes por archivo.
+- La base ocupa alrededor de 630 bytes por archivo con 100 000 archivos sintéticos; falta medir una colección real.
 - Las mediciones son preliminares y sintéticas; falta comparar con una colección real y con Firebird.
 
 ## Próximos pasos
 
-1. Compactar el esquema antes de abrir una colección real: IDs binarios o enteros, fechas enteras y menos copias de ruta, con migración y banco comparativo.
-2. Extracción de PDF y EPUB en `Itarsh.Worker`, con cola persistente, límites y verificación de versión.
-3. FTS5 sobre el texto extraído y estado de indexación visible en los resultados.
-4. Vista previa bajo demanda con WebView2.
-5. Reconciliación al iniciar, `FileSystemWatcher` agrupado y raíces de red.
-6. Contratos versionados con NomiFix y observación de salidas de TeleVault.
-7. Medir una colección real y comparar SQLite con Firebird usando el banco.
+1. Extracción de PDF y EPUB en `Itarsh.Worker`, con cola persistente, límites y verificación de versión.
+2. FTS5 sobre el texto extraído y estado de indexación visible en los resultados.
+3. Vista previa bajo demanda con WebView2.
+4. Reconciliación al iniciar, `FileSystemWatcher` agrupado y raíces de red.
+5. Contratos versionados con NomiFix y observación de salidas de TeleVault.
+6. Medir una colección real y comparar SQLite con Firebird usando el banco.
 
 ## El nombre
 

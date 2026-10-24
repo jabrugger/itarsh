@@ -1,4 +1,3 @@
-using System.Globalization;
 using Microsoft.Data.Sqlite;
 
 namespace Itarsh.Infrastructure.Sqlite;
@@ -8,15 +7,16 @@ internal static class SqliteValues
     public const string StatePresent = "present";
     public const string StateMissing = "missing";
 
-    public static string Text(DateTimeOffset value) =>
-        value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+    public static long ToTicks(DateTimeOffset value) => value.UtcDateTime.Ticks;
 
-    public static DateTimeOffset ParseDateTimeOffset(string value) =>
-        System.DateTimeOffset.Parse(value, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+    public static DateTimeOffset FromTicks(long ticks) => new(ticks, TimeSpan.Zero);
 
-    public static string Text(Guid value) => value.ToString("D");
+    public static byte[] Blob(Guid value) => value.ToByteArray();
 
-    public static Guid ParseGuid(string value) => System.Guid.Parse(value);
+    public static Guid ParseGuid(byte[] value) => new(value);
+
+    public static Guid GetGuid(this SqliteDataReader reader, int ordinal) =>
+        new(reader.GetFieldValue<byte[]>(ordinal));
 
     public static SqliteParameter Add(this SqliteCommand command, string name, object? value)
     {
@@ -31,5 +31,5 @@ internal static class SqliteValues
         reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
 
     public static DateTimeOffset? GetNullableDateTimeOffset(this SqliteDataReader reader, int ordinal) =>
-        reader.IsDBNull(ordinal) ? null : ParseDateTimeOffset(reader.GetString(ordinal));
+        reader.IsDBNull(ordinal) ? null : FromTicks(reader.GetInt64(ordinal));
 }

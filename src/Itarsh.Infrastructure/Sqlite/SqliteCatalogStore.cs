@@ -48,7 +48,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
                 BackupBeforeMigration();
             }
 
-            SqliteMigrator.Migrate(_factory, warning => LastMigrationWarning = warning);
+            SqliteMigrator.Migrate(_factory);
             _migrated = true;
         }
 
@@ -74,7 +74,6 @@ public sealed class SqliteCatalogStore : ICatalogStore
     public async Task<CatalogRoot> AddRootAsync(string path, CancellationToken cancellationToken = default)
     {
         var normalized = RootPath.Normalize(path);
-        var folded = SearchText.Fold(normalized);
         var pathKey = SearchText.PathKey(normalized);
         var createdUtc = DateTimeOffset.UtcNow;
 
@@ -105,14 +104,13 @@ public sealed class SqliteCatalogStore : ICatalogStore
             {
                 command.Transaction = transaction;
                 command.CommandText = """
-                    INSERT INTO roots (id, path, path_folded, path_key, is_available, created_utc)
-                    VALUES ($id, $path, $path_folded, $path_key, 1, $created);
+                    INSERT INTO roots (id, path, path_key, is_available, created_utc)
+                    VALUES ($id, $path, $path_key, 1, $created);
                     """;
-                command.Add("$id", SqliteValues.Text(root.Id));
+                command.Add("$id", SqliteValues.Blob(root.Id));
                 command.Add("$path", root.Path);
-                command.Add("$path_folded", folded);
                 command.Add("$path_key", pathKey);
-                command.Add("$created", SqliteValues.Text(root.CreatedUtc));
+                command.Add("$created", SqliteValues.ToTicks(root.CreatedUtc));
                 command.ExecuteNonQuery();
             }
 
@@ -155,7 +153,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
               FROM roots
              WHERE id = $id;
             """;
-        command.Add("$id", SqliteValues.Text(rootId));
+        command.Add("$id", SqliteValues.Blob(rootId));
 
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadRoot(reader) : null;
@@ -171,7 +169,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
             using var command = connection.CreateCommand();
             command.CommandText = "UPDATE roots SET is_available = $available WHERE id = $id;";
             command.Add("$available", isAvailable ? 1 : 0);
-            command.Add("$id", SqliteValues.Text(rootId));
+            command.Add("$id", SqliteValues.Blob(rootId));
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -189,7 +187,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
               FROM files
              WHERE root_id = $root;
             """;
-        command.Add("$root", SqliteValues.Text(rootId));
+        command.Add("$root", SqliteValues.Blob(rootId));
 
         var entries = new List<ExistingFile>();
         using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -197,10 +195,10 @@ public sealed class SqliteCatalogStore : ICatalogStore
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             entries.Add(new ExistingFile(
-                SqliteValues.ParseGuid(reader.GetString(0)),
+                reader.GetGuid(0),
                 reader.GetString(1),
                 reader.GetInt64(2),
-                SqliteValues.ParseDateTimeOffset(reader.GetString(3)),
+                SqliteValues.FromTicks(reader.GetInt64(3)),
                 reader.GetInt64(4),
                 reader.GetNullableString(5),
                 reader.GetString(6) == SqliteValues.StatePresent ? EntryState.Present : EntryState.Missing));
@@ -215,7 +213,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
         DateTimeOffset observedUtc,
         CancellationToken cancellationToken = default)
     {
-        var observed = SqliteValues.Text(observedUtc);
+        var observed = SqliteValues.ToTicks(observedUtc);
 
         await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
 
@@ -241,7 +239,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
                 var insertObserved = insert.Add("$observed", observed);
                 var insertVersion = insert.Add("$version", null);
                 var insertIdentity = insert.Add("$identity", null);
-                insertRoot.Value = SqliteValues.Text(rootId);
+                insertRoot.Value = SqliteValues.Blob(rootId);
 
                 var updateId = update.Add("$id", null);
                 var updatePath = update.Add("$path", null);
@@ -265,13 +263,13 @@ public sealed class SqliteCatalogStore : ICatalogStore
                     var pathFolded = SearchText.Fold(file.RelativePath);
                     var pathKey = SearchText.PathKey(file.RelativePath);
                     var nameFolded = SearchText.Fold(file.Name);
-                    var created = SqliteValues.Text(file.CreatedUtc);
-                    var modified = SqliteValues.Text(file.ModifiedUtc);
+                    var created = SqliteValues.ToTicks(file.CreatedUtc);
+                    var modified = SqliteValues.ToTicks(file.ModifiedUtc);
                     var identity = (object?)file.Identity ?? DBNull.Value;
 
                     if (change.Kind == ScanChangeKind.Added)
                     {
-                        insertId.Value = SqliteValues.Text(change.Id);
+                        insertId.Value = SqliteValues.Blob(change.Id);
                         insertPath.Value = file.RelativePath;
                         insertPathFolded.Value = pathFolded;
                         insertPathKey.Value = pathKey;
@@ -287,7 +285,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
                     }
                     else
                     {
-                        updateId.Value = SqliteValues.Text(change.Id);
+                        updateId.Value = SqliteValues.Blob(change.Id);
                         updatePath.Value = file.RelativePath;
                         updatePathFolded.Value = pathFolded;
                         updatePathKey.Value = pathKey;
@@ -314,7 +312,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
                 foreach (var update in batch.IdentityUpdates)
                 {
                     value.Value = update.Identity;
-                    id.Value = SqliteValues.Text(update.Id);
+                    id.Value = SqliteValues.Blob(update.Id);
                     await identity.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 }
             }
@@ -334,7 +332,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
         DateTimeOffset observedUtc,
         CancellationToken cancellationToken = default)
     {
-        var observed = SqliteValues.Text(observedUtc);
+        var observed = SqliteValues.ToTicks(observedUtc);
 
         await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
 
@@ -353,7 +351,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
 
                 foreach (var missingId in missingIds)
                 {
-                    id.Value = SqliteValues.Text(missingId);
+                    id.Value = SqliteValues.Blob(missingId);
                     await missing.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 }
             }
@@ -370,7 +368,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
                     """;
                 root.Add("$observed", observed);
                 root.Add("$complete", complete ? 1 : 0);
-                root.Add("$id", SqliteValues.Text(rootId));
+                root.Add("$id", SqliteValues.Blob(rootId));
                 await root.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
 
@@ -440,11 +438,11 @@ public sealed class SqliteCatalogStore : ICatalogStore
 
     private static CatalogRoot ReadRoot(SqliteDataReader reader) => new()
     {
-        Id = SqliteValues.ParseGuid(reader.GetString(0)),
+        Id = reader.GetGuid(0),
         Path = reader.GetString(1),
         VolumeId = reader.GetNullableString(2),
         IsAvailable = reader.GetInt64(3) != 0,
-        CreatedUtc = SqliteValues.ParseDateTimeOffset(reader.GetString(4)),
+        CreatedUtc = SqliteValues.FromTicks(reader.GetInt64(4)),
         LastScanUtc = reader.GetNullableDateTimeOffset(5),
         LastFullScanUtc = reader.GetNullableDateTimeOffset(6)
     };

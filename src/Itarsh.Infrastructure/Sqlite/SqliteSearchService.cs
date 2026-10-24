@@ -57,7 +57,7 @@ public sealed class SqliteSearchService : ISearchService
         if (query.RootId is { } rootId)
         {
             filters.Add("f.root_id = $root");
-            parameters["$root"] = SqliteValues.Text(rootId);
+            parameters["$root"] = SqliteValues.Blob(rootId);
         }
 
         if (extensions.Count > 0)
@@ -77,13 +77,13 @@ public sealed class SqliteSearchService : ISearchService
         if (query.ModifiedFrom is { } modifiedFrom)
         {
             filters.Add("f.modified_utc >= $modified_from");
-            parameters["$modified_from"] = SqliteValues.Text(modifiedFrom);
+            parameters["$modified_from"] = SqliteValues.ToTicks(modifiedFrom);
         }
 
         if (query.ModifiedTo is { } modifiedTo)
         {
             filters.Add("f.modified_utc <= $modified_to");
-            parameters["$modified_to"] = SqliteValues.Text(modifiedTo);
+            parameters["$modified_to"] = SqliteValues.ToTicks(modifiedTo);
         }
 
         var ftsTokens = tokens.Where(token => token.Length >= 3).ToArray();
@@ -129,7 +129,7 @@ public sealed class SqliteSearchService : ISearchService
                     "(modified_utc < $cursor_modified OR (modified_utc = $cursor_modified AND id > $cursor_id))";
                 cursorConditionSimple =
                     "(f.modified_utc < $cursor_modified OR (f.modified_utc = $cursor_modified AND f.id > $cursor_id))";
-                parameters["$cursor_modified"] = SqliteValues.Text(cursor.ModifiedUtc);
+                parameters["$cursor_modified"] = SqliteValues.ToTicks(cursor.ModifiedUtc);
             }
             else
             {
@@ -144,7 +144,7 @@ public sealed class SqliteSearchService : ISearchService
                 parameters["$cursor_name"] = cursor.NameFolded;
             }
 
-            parameters["$cursor_id"] = SqliteValues.Text(cursor.Id);
+            parameters["$cursor_id"] = SqliteValues.Blob(cursor.Id);
         }
 
         var orderRanked = query.Sort == SearchSort.ModifiedDesc
@@ -240,17 +240,17 @@ public sealed class SqliteSearchService : ISearchService
     {
         var entry = new CatalogEntry
         {
-            Id = SqliteValues.ParseGuid(reader.GetString(0)),
-            RootId = SqliteValues.ParseGuid(reader.GetString(1)),
+            Id = reader.GetGuid(0),
+            RootId = reader.GetGuid(1),
             RootPath = reader.GetString(2),
             RootAvailable = reader.GetInt64(3) != 0,
             RelativePath = reader.GetString(4),
             Name = reader.GetString(5),
             Extension = reader.GetString(6),
             SizeBytes = reader.GetInt64(7),
-            CreatedUtc = SqliteValues.ParseDateTimeOffset(reader.GetString(8)),
-            ModifiedUtc = SqliteValues.ParseDateTimeOffset(reader.GetString(9)),
-            ObservedUtc = SqliteValues.ParseDateTimeOffset(reader.GetString(10)),
+            CreatedUtc = SqliteValues.FromTicks(reader.GetInt64(8)),
+            ModifiedUtc = SqliteValues.FromTicks(reader.GetInt64(9)),
+            ObservedUtc = SqliteValues.FromTicks(reader.GetInt64(10)),
             ContentVersion = reader.GetInt64(11),
             Identity = reader.GetNullableString(12),
             State = reader.GetString(13) == SqliteValues.StatePresent ? EntryState.Present : EntryState.Missing
