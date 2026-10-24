@@ -6,7 +6,14 @@
     <AssemblyName>Itarsh</AssemblyName>
     <RootNamespace>Itarsh.Desktop</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\..\Assets\Branding\Guanaco\itarsh-guanaco-v2.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="..\..\Assets\Branding\Guanaco\itarsh-guanaco-v2.ico" Link="Assets\itarsh.ico" />
+    <Resource Include="..\..\Assets\Branding\Guanaco\itarsh-icono-v2.png" Link="Assets\itarsh-icono.png" />
+    <Resource Include="..\..\Assets\Branding\Guanaco\itarsh-mascota-v2.png" Link="Assets\itarsh-mascota.png" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Itarsh.Core\Itarsh.Core.csproj" />
