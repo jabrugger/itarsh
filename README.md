@@ -43,6 +43,7 @@ dotnet run --project src/Itarsh.Desktop
 | `src/Itarsh.Core` | Modelo, contratos y casos de uso. Planificador de escaneos, sin dependencias de SQLite ni de WPF. |
 | `src/Itarsh.Infrastructure` | SQLite y FTS5, migraciones, enumeración del sistema de archivos, identidad nativa de Windows y consultas. |
 | `src/Itarsh.Desktop` | Aplicación WPF con MVVM: búsqueda, filtros, paginación, resultados virtualizados y acciones sobre archivos. |
+| `tools/Itarsh.Bench` | Banco de pruebas de catálogo, consultas y paginación, con base temporal aislada. |
 | `tests/Itarsh.Tests` | Pruebas del planificador, del catálogo, de la búsqueda, de las migraciones y de la interfaz (view model). |
 
 `Itarsh.Worker` (extracción en proceso auxiliar) todavía no existe.
@@ -95,13 +96,40 @@ La identidad se captura con `GetFileInformationByHandleEx(FileIdInfo)` (128 bits
 
 SQLite usa FTS5 con tokenizador `trigram` (`Migrations/002_search_fts.sql`). Si el SQLite en uso no incluye ese módulo, la migración se omite y la búsqueda cae a `LIKE` sobre las columnas plegadas; el catálogo sigue funcionando.
 
-Los términos de tres letras o más se resuelven con FTS. Los de una o dos letras no pueden resolverse con trigram y se aplican como `LIKE` **sobre las filas que ya filtró FTS** cuando la consulta combina términos largos y cortos. Una consulta compuesta únicamente por términos de una o dos letras todavía recorre la tabla; es el único caso que queda fuera del índice y está pendiente de medir.
+Los términos de tres letras o más se resuelven con FTS. Los de una o dos letras no pueden resolverse con trigram y se aplican como `LIKE` **sobre las filas que ya filtró FTS** cuando la consulta combina términos largos y cortos. Una consulta compuesta únicamente por términos de una o dos letras todavía recorre la tabla; es el único caso que queda fuera del índice y el banco de pruebas lo mide aparte.
 
 La primera página no calcula totales: pide 201 filas, muestra 200 y usa la fila extra sólo para saber si hay más. La continuación usa un cursor (coincidencia de nombre, nombre plegado e ID), no `OFFSET`: si se agregan archivos mientras se pagina, no se repiten ni se saltean los resultados ya vistos. El orden es determinista por coincidencia de nombre, nombre plegado e ID.
 
 ### Escritura y recuperación
 
 Cada lote de 500 archivos se confirma en su propia transacción; el cierre del escaneo marca ausencias y actualiza la raíz en otra transacción. Las lecturas usan conexiones separadas y WAL, así que ven los lotes ya confirmados. Si se cancela o falla un lote, lo anterior queda catalogado y el próximo escaneo reconcilia. Antes de aplicar migraciones pendientes se crea una copia coherente con la API de backup de SQLite.
+
+## Banco de pruebas
+
+`tools/Itarsh.Bench` mide la inserción por lotes, el tamaño de la base y del índice FTS, consultas p50/p95 y paginación por cursor. Por defecto usa una base temporal y no toca `%LOCALAPPDATA%`. Con `--scan` recorre una carpeta real en una base aislada y sólo lee sus metadatos.
+
+```powershell
+dotnet run -c Release --project tools/Itarsh.Bench -- --files 100000
+dotnet run -c Release --project tools/Itarsh.Bench -- --scan "D:\Colección"
+```
+
+Opciones: `--db` para una base concreta, `--overwrite` para reemplazarla, `--runs` para repeticiones, `--keep` para conservar la temporal. `--help` muestra la lista completa.
+
+Medición de referencia en esta máquina (Windows, NTFS, .NET 10, 100 000 archivos sintéticos con nombres y rutas cortas):
+
+| Métrica | Resultado |
+| --- | --- |
+| Inserción por lotes | 17,0 s |
+| Base completa | 90,8 MB |
+| Índice FTS trigram (aprox.) | 14,9 MB |
+| Primera página sin texto, p95 | 51 ms |
+| Fragmento de nombre, p95 | 117 ms |
+| Fragmento de ruta, p95 | 33 ms |
+| Consulta mixta larga + corta, p95 | 95 ms |
+| Sólo término de 1-2 letras, p95 | 60 ms |
+| Paginación por cursor | 44,5 ms por página |
+
+Son mediciones preliminares, no una garantía: los nombres sintéticos son más uniformes que una colección real y el hardware de cada equipo cambia el resultado. El banco existe para comparar cambios y, más adelante, motores.
 
 ## Limitaciones conocidas
 
@@ -114,16 +142,16 @@ Cada lote de 500 archivos se confirma en su propia transacción; el cierre del e
 - Los cambios de contenido se detectan por tamaño y fecha; no se calculan hashes de la colección.
 - Una búsqueda compuesta sólo por términos de una o dos letras todavía recorre la tabla.
 - No hay un botón para cancelar un escaneo desde la interfaz; al cerrar la aplicación se conservan los lotes ya confirmados.
-- No hay mediciones de rendimiento ni comparación con Firebird.
+- Las mediciones son preliminares y sintéticas; falta comparar con una colección real y con Firebird.
 
 ## Próximos pasos
 
-1. Banco de pruebas con 100 000 archivos: tamaño del índice trigram, consultas con y sin términos cortos, primer escaneo y memoria.
-2. Extracción de PDF y EPUB en `Itarsh.Worker`, con cola persistente, límites y verificación de versión.
-3. FTS5 sobre el texto extraído y estado de indexación visible en los resultados.
-4. Vista previa bajo demanda con WebView2.
-5. Reconciliación al iniciar, `FileSystemWatcher` agrupado y raíces de red.
-6. Contratos versionados con NomiFix y observación de salidas de TeleVault.
+1. Extracción de PDF y EPUB en `Itarsh.Worker`, con cola persistente, límites y verificación de versión.
+2. FTS5 sobre el texto extraído y estado de indexación visible en los resultados.
+3. Vista previa bajo demanda con WebView2.
+4. Reconciliación al iniciar, `FileSystemWatcher` agrupado y raíces de red.
+5. Contratos versionados con NomiFix y observación de salidas de TeleVault.
+6. Medir una colección real y comparar SQLite con Firebird usando el banco.
 
 ## El nombre
 
