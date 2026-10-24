@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS roots (
 CREATE UNIQUE INDEX IF NOT EXISTS ux_roots_path_key ON roots (path_key);
 
 CREATE TABLE IF NOT EXISTS files (
-    id                   BLOB    NOT NULL PRIMARY KEY,
+    seq                  INTEGER NOT NULL PRIMARY KEY,
+    id                   BLOB    NOT NULL UNIQUE,
     root_id              BLOB    NOT NULL REFERENCES roots (id) ON DELETE CASCADE,
     relative_path        TEXT    NOT NULL,
     relative_path_folded TEXT    NOT NULL,
@@ -46,29 +47,29 @@ CREATE VIRTUAL TABLE files_fts USING fts5 (
     name_folded,
     relative_path_folded,
     content = 'files',
-    content_rowid = 'rowid',
+    content_rowid = 'seq',
     tokenize = 'trigram'
 );
 
 CREATE TRIGGER files_fts_ai AFTER INSERT ON files
 BEGIN
     INSERT INTO files_fts (rowid, name_folded, relative_path_folded)
-    VALUES (new.rowid, new.name_folded, new.relative_path_folded);
+    VALUES (new.seq, new.name_folded, new.relative_path_folded);
 END;
 
 CREATE TRIGGER files_fts_ad AFTER DELETE ON files
 BEGIN
     INSERT INTO files_fts (files_fts, rowid, name_folded, relative_path_folded)
-    VALUES ('delete', old.rowid, old.name_folded, old.relative_path_folded);
+    VALUES ('delete', old.seq, old.name_folded, old.relative_path_folded);
 END;
 
 CREATE TRIGGER files_fts_au AFTER UPDATE OF name_folded, relative_path_folded ON files
 BEGIN
     INSERT INTO files_fts (files_fts, rowid, name_folded, relative_path_folded)
-    VALUES ('delete', old.rowid, old.name_folded, old.relative_path_folded);
+    VALUES ('delete', old.seq, old.name_folded, old.relative_path_folded);
 
     INSERT INTO files_fts (rowid, name_folded, relative_path_folded)
-    VALUES (new.rowid, new.name_folded, new.relative_path_folded);
+    VALUES (new.seq, new.name_folded, new.relative_path_folded);
 END;
 
 INSERT INTO app_meta (key, value) VALUES ('fts5_trigram', '1');

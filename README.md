@@ -10,7 +10,7 @@ TeleVault descarga. NomiFix organiza. Itarsh encuentra.
 
 Primera versión con correcciones de identidad y uso: el catálogo distingue archivos iguales salvo acentos, recupera archivos que reaparecen, no inventa renombrados por tamaño y fecha, permite recorrer todos los resultados y busca en todas las carpetas por defecto.
 
-Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 1 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. La suite tiene 72 pruebas.
+Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 1 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. La suite tiene 74 pruebas.
 
 ## Requisitos
 
@@ -74,7 +74,7 @@ La búsqueda y la identidad usan dos representaciones distintas:
 
 Las raíces usan la misma separación (`path_key`). Dos carpetas que sólo difieren por acentos no se confunden.
 
-La base nueva se crea como **versión 1 compacta**: `id` y `root_id` son BLOB de 16 bytes, las fechas son ticks UTC en `INTEGER`, y el FTS usa contenido externo (`content = 'files'`) con triggers que usan el comando `'delete'` para actualizar el índice. Se conserva `relative_path_key` para la identidad de ruta; no se depende de una collation personalizada. Una base creada por las versiones previas de esta etapa no se migra: se rechaza con un mensaje para eliminarla, ya que no existían catálogos reales.
+La base nueva se crea como **versión 1 compacta**: `id` y `root_id` son BLOB de 16 bytes, las fechas son ticks UTC en `INTEGER`, y el FTS usa contenido externo (`content = 'files'`) con triggers que usan el comando `'delete'` para actualizar el índice. `files.seq` es `INTEGER PRIMARY KEY` y `id` es BLOB único; el índice apunta a `content_rowid = 'seq'`, así un `VACUUM`, un volcado o una restauración no pueden desalinear el FTS de los archivos. Se conserva `relative_path_key` para la identidad de ruta; no se depende de una collation personalizada. Una base creada por las versiones previas de esta etapa no se migra: se rechaza con un mensaje para eliminarla, ya que no existían catálogos reales.
 
 ### Renombrados y movimientos
 
@@ -113,18 +113,18 @@ dotnet run -c Release --project tools/Itarsh.Bench -- --scan "D:\Colección"
 
 Opciones: `--db` para una base concreta, `--overwrite` para reemplazarla, `--runs` para repeticiones, `--keep` para conservar la temporal. `--help` muestra la lista completa.
 
-Medición de referencia en esta máquina (Windows, NTFS, .NET 10, 100 000 archivos sintéticos con nombres y rutas cortas):
+Medición de referencia en esta máquina (Windows, NTFS, .NET 10, 100 000 archivos sintéticos con nombres y rutas cortas, 20 repeticiones por consulta):
 
 | Métrica | Resultado |
 | --- | --- |
-| Inserción por lotes | 15,6 s |
+| Inserción por lotes | 13,9 s |
 | Base completa | 63,1 MB |
 | Índice FTS trigram (aprox.) | 14,9 MB |
-| Primera página sin texto, p95 | 0,9 ms |
-| Fragmento de nombre, p95 | 85 ms |
-| Fragmento de ruta, p95 | 20 ms |
-| Consulta mixta larga + corta, p95 | 92 ms |
-| Sólo término de 1-2 letras, p95 | 59 ms |
+| Primera página sin texto, p95 | 1,0 ms |
+| Fragmento de nombre, p95 | 79 ms |
+| Fragmento de ruta, p95 | 22 ms |
+| Consulta mixta larga + corta, p95 | 91 ms |
+| Sólo término de 1-2 letras, p95 | 60 ms |
 | Paginación por cursor | 0,5 ms por página |
 
 La versión compacta redujo la base de 94,8 MB a 63,1 MB cada 100 000 archivos, manteniendo las latencias. Son mediciones preliminares, no una garantía: los nombres sintéticos son más uniformes que una colección real y el hardware de cada equipo cambia el resultado. El banco existe para comparar cambios y, más adelante, motores.

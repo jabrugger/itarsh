@@ -36,6 +36,13 @@ public static class SqliteMigrator
         {
             if (applied.Count == 1 && applied.Contains(CurrentVersion))
             {
+                if (!HasSeqColumn(connection))
+                {
+                    throw new InvalidOperationException(
+                        "La base fue creada por una versión anterior del esquema compacto y no tiene la columna files.seq. " +
+                        "Al no existir catálogos reales, eliminá catalog.db y volvé a abrir la aplicación.");
+                }
+
                 return;
             }
 
@@ -124,6 +131,13 @@ public static class SqliteMigrator
         using var command = connection.CreateCommand();
         command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = $name;";
         command.Add("$name", name);
+        return Convert.ToInt64(command.ExecuteScalar(), System.Globalization.CultureInfo.InvariantCulture) > 0;
+    }
+
+    private static bool HasSeqColumn(SqliteConnection connection)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT COUNT(*) FROM pragma_table_info('files') WHERE name = 'seq';";
         return Convert.ToInt64(command.ExecuteScalar(), System.Globalization.CultureInfo.InvariantCulture) > 0;
     }
 

@@ -92,7 +92,7 @@ public sealed class SqliteSearchService : ISearchService
 
         if (useFts)
         {
-            filters.Add("f.rowid IN (SELECT rowid FROM files_fts WHERE files_fts MATCH $match)");
+            filters.Add("f.seq IN (SELECT rowid FROM files_fts WHERE files_fts MATCH $match)");
             parameters["$match"] = BuildMatch(ftsTokens);
         }
 
