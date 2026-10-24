@@ -12,8 +12,6 @@ Primera versión con correcciones de identidad y uso: el catálogo distingue arc
 
 Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 1 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. La suite tiene 72 pruebas.
 
-La propuesta técnica completa está en `Documentos/Itarsh_arquitectura_basica_propuesta.docx` y la presentación en `Documentos/Itarsh_presentacion.docx`.
-
 ## Requisitos
 
 - Windows 10 o posterior.
