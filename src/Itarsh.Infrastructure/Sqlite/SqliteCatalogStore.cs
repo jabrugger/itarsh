@@ -1,0 +1,375 @@
+using Itarsh.Core.Abstractions;
+using Itarsh.Core.Model;
+using Itarsh.Core.Scanning;
+using Itarsh.Core.Text;
+using Microsoft.Data.Sqlite;
+
+namespace Itarsh.Infrastructure.Sqlite;
+
+/// <summary>
+/// Catálogo SQLite con un único coordinador de escritura.
+/// Las lecturas usan conexiones separadas y transacciones cortas.
+/// </summary>
+public sealed class SqliteCatalogStore : ICatalogStore
+{
+    private readonly SqliteConnectionFactory _factory;
+    private readonly SemaphoreSlim _writeGate = new(1, 1);
+    private readonly object _migrationLock = new();
+    private bool _migrated;
+
+    public SqliteCatalogStore(SqliteConnectionFactory factory)
+    {
+        _factory = factory;
+    }
+
+    public string? LastMigrationWarning { get; private set; }
+
+    public Task EnsureCreatedAsync(CancellationToken cancellationToken = default)
+    {
+        if (_migrated)
+        {
+            return Task.CompletedTask;
+        }
+
+        lock (_migrationLock)
+        {
+            if (_migrated)
+            {
+                return Task.CompletedTask;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var databaseExists = File.Exists(_factory.DatabasePath) && new FileInfo(_factory.DatabasePath).Length > 0;
+            var pending = SqliteMigrator.PendingVersions(_factory);
+
+            if (databaseExists && pending.Count > 0)
+            {
+                BackupBeforeMigration();
+            }
+
+            SqliteMigrator.Migrate(_factory, warning => LastMigrationWarning = warning);
+            _migrated = true;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private void BackupBeforeMigration()
+    {
+        var directory = Path.GetDirectoryName(_factory.DatabasePath) ?? ".";
+        var stamp = DateTimeOffset.UtcNow.ToString("yyyyMMdd'T'HHmmss'Z'");
+        var backupPath = Path.Combine(directory, $"catalog.backup-{stamp}.db");
+
+        try
+        {
+            SqliteMigrator.Backup(_factory, backupPath);
+        }
+        catch (Exception exception) when (exception is SqliteException or IOException or UnauthorizedAccessException)
+        {
+            LastMigrationWarning = $"No se pudo crear la copia previa a la migración: {exception.Message}";
+        }
+    }
+
+    public async Task<CatalogRoot> AddRootAsync(string path, CancellationToken cancellationToken = default)
+    {
+        var normalized = RootPath.Normalize(path);
+        var folded = SearchText.Fold(normalized);
+        var createdUtc = DateTimeOffset.UtcNow;
+
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            using var connection = _factory.Open();
+            using var transaction = connection.BeginTransaction();
+
+            var existing = FindRootByPath(connection, transaction, folded);
+
+            if (existing is not null)
+            {
+                transaction.Commit();
+                return existing;
+            }
+
+            var root = new CatalogRoot
+            {
+                Id = Guid.NewGuid(),
+                Path = normalized,
+                CreatedUtc = createdUtc,
+                IsAvailable = true
+            };
+
+            using (var command = connection.CreateCommand())
+            {
+                command.Transaction = transaction;
+                command.CommandText = """
+                    INSERT INTO roots (id, path, path_folded, is_available, created_utc)
+                    VALUES ($id, $path, $path_folded, 1, $created);
+                    """;
+                command.Add("$id", SqliteValues.Text(root.Id));
+                command.Add("$path", root.Path);
+                command.Add("$path_folded", folded);
+                command.Add("$created", SqliteValues.Text(root.CreatedUtc));
+                command.ExecuteNonQuery();
+            }
+
+            transaction.Commit();
+            return root;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<CatalogRoot>> GetRootsAsync(CancellationToken cancellationToken = default)
+    {
+        using var connection = _factory.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT id, path, volume_id, is_available, created_utc, last_scan_utc, last_full_scan_utc
+              FROM roots
+             ORDER BY path_folded;
+            """;
+
+        var roots = new List<CatalogRoot>();
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            roots.Add(ReadRoot(reader));
+        }
+
+        return roots;
+    }
+
+    public async Task<CatalogRoot?> GetRootAsync(Guid rootId, CancellationToken cancellationToken = default)
+    {
+        using var connection = _factory.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT id, path, volume_id, is_available, created_utc, last_scan_utc, last_full_scan_utc
+              FROM roots
+             WHERE id = $id;
+            """;
+        command.Add("$id", SqliteValues.Text(rootId));
+
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? ReadRoot(reader) : null;
+    }
+
+    public async Task SetRootAvailabilityAsync(Guid rootId, bool isAvailable, CancellationToken cancellationToken = default)
+    {
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            using var connection = _factory.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE roots SET is_available = $available WHERE id = $id;";
+            command.Add("$available", isAvailable ? 1 : 0);
+            command.Add("$id", SqliteValues.Text(rootId));
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<ExistingFile>> LoadScanSnapshotAsync(Guid rootId, CancellationToken cancellationToken = default)
+    {
+        using var connection = _factory.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT id, relative_path, size_bytes, modified_utc, content_version, identity
+              FROM files
+             WHERE root_id = $root;
+            """;
+        command.Add("$root", SqliteValues.Text(rootId));
+
+        var entries = new List<ExistingFile>();
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            entries.Add(new ExistingFile(
+                SqliteValues.ParseGuid(reader.GetString(0)),
+                reader.GetString(1),
+                reader.GetInt64(2),
+                SqliteValues.ParseDateTimeOffset(reader.GetString(3)),
+                reader.GetInt64(4),
+                reader.GetNullableString(5)));
+        }
+
+        return entries;
+    }
+
+    public async Task ApplyScanAsync(
+        Guid rootId,
+        ScanPlan plan,
+        DateTimeOffset observedUtc,
+        CancellationToken cancellationToken = default)
+    {
+        var observed = SqliteValues.Text(observedUtc);
+
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            using var connection = _factory.Open();
+            using var transaction = connection.BeginTransaction();
+
+            using (var insert = CreateInsertCommand(connection, transaction))
+            using (var update = CreateUpdateCommand(connection, transaction))
+            {
+                foreach (var change in plan.Changes)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    var file = change.File;
+
+                    if (change.Kind == ScanChangeKind.Added)
+                    {
+                        insert.Add("$id", SqliteValues.Text(change.Id));
+                        insert.Add("$root", SqliteValues.Text(rootId));
+                        insert.Add("$path", file.RelativePath);
+                        insert.Add("$path_folded", SearchText.Fold(file.RelativePath));
+                        insert.Add("$name", file.Name);
+                        insert.Add("$name_folded", SearchText.Fold(file.Name));
+                        insert.Add("$extension", file.Extension);
+                        insert.Add("$size", file.SizeBytes);
+                        insert.Add("$created", SqliteValues.Text(file.CreatedUtc));
+                        insert.Add("$modified", SqliteValues.Text(file.ModifiedUtc));
+                        insert.Add("$observed", observed);
+                        insert.Add("$version", change.ContentVersion);
+                        insert.Add("$identity", file.Identity);
+                        await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                        insert.Parameters.Clear();
+                    }
+                    else
+                    {
+                        update.Add("$id", SqliteValues.Text(change.Id));
+                        update.Add("$path", file.RelativePath);
+                        update.Add("$path_folded", SearchText.Fold(file.RelativePath));
+                        update.Add("$name", file.Name);
+                        update.Add("$name_folded", SearchText.Fold(file.Name));
+                        update.Add("$extension", file.Extension);
+                        update.Add("$size", file.SizeBytes);
+                        update.Add("$created", SqliteValues.Text(file.CreatedUtc));
+                        update.Add("$modified", SqliteValues.Text(file.ModifiedUtc));
+                        update.Add("$observed", observed);
+                        update.Add("$version", change.ContentVersion);
+                        update.Add("$identity", file.Identity);
+                        await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                        update.Parameters.Clear();
+                    }
+                }
+            }
+
+            using (var missing = connection.CreateCommand())
+            {
+                missing.Transaction = transaction;
+                missing.CommandText = "UPDATE files SET state = $state, observed_utc = $observed WHERE id = $id;";
+                missing.Add("$state", SqliteValues.StateMissing);
+                missing.Add("$observed", observed);
+                var id = missing.Add("$id", null);
+
+                foreach (var missingId in plan.Missing)
+                {
+                    id.Value = SqliteValues.Text(missingId);
+                    await missing.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            using (var root = connection.CreateCommand())
+            {
+                root.Transaction = transaction;
+                root.CommandText = """
+                    UPDATE roots
+                       SET is_available = 1,
+                           last_scan_utc = $observed,
+                           last_full_scan_utc = CASE WHEN $complete = 1 THEN $observed ELSE last_full_scan_utc END
+                     WHERE id = $id;
+                    """;
+                root.Add("$observed", observed);
+                root.Add("$complete", plan.Complete ? 1 : 0);
+                root.Add("$id", SqliteValues.Text(rootId));
+                await root.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            transaction.Commit();
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    private static CatalogRoot? FindRootByPath(SqliteConnection connection, SqliteTransaction transaction, string foldedPath)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT id, path, volume_id, is_available, created_utc, last_scan_utc, last_full_scan_utc
+              FROM roots
+             WHERE path_folded = $folded;
+            """;
+        command.Add("$folded", foldedPath);
+
+        using var reader = command.ExecuteReader();
+        return reader.Read() ? ReadRoot(reader) : null;
+    }
+
+    private static SqliteCommand CreateInsertCommand(SqliteConnection connection, SqliteTransaction transaction)
+    {
+        var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            INSERT INTO files (
+                id, root_id, relative_path, relative_path_folded, name, name_folded,
+                extension, size_bytes, created_utc, modified_utc, observed_utc,
+                content_version, identity, state)
+            VALUES (
+                $id, $root, $path, $path_folded, $name, $name_folded,
+                $extension, $size, $created, $modified, $observed,
+                $version, $identity, 'present');
+            """;
+        return command;
+    }
+
+    private static SqliteCommand CreateUpdateCommand(SqliteConnection connection, SqliteTransaction transaction)
+    {
+        var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            UPDATE files
+               SET relative_path = $path,
+                   relative_path_folded = $path_folded,
+                   name = $name,
+                   name_folded = $name_folded,
+                   extension = $extension,
+                   size_bytes = $size,
+                   created_utc = $created,
+                   modified_utc = $modified,
+                   observed_utc = $observed,
+                   content_version = $version,
+                   identity = COALESCE($identity, identity),
+                   state = 'present'
+             WHERE id = $id;
+            """;
+        return command;
+    }
+
+    private static CatalogRoot ReadRoot(SqliteDataReader reader) => new()
+    {
+        Id = SqliteValues.ParseGuid(reader.GetString(0)),
+        Path = reader.GetString(1),
+        VolumeId = reader.GetNullableString(2),
+        IsAvailable = reader.GetInt64(3) != 0,
+        CreatedUtc = SqliteValues.ParseDateTimeOffset(reader.GetString(4)),
+        LastScanUtc = reader.GetNullableDateTimeOffset(5),
+        LastFullScanUtc = reader.GetNullableDateTimeOffset(6)
+    };
+}

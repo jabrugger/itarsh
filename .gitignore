@@ -1,0 +1,16 @@
+.work-doc/
+
+# .NET
+bin/
+obj/
+*.user
+*.suo
+.vs/
+TestResults/
+*.binlog
+
+# Publicación local
+publish/
+
+# Documentos locales por ahora
+/Documentos/

@@ -1,0 +1,67 @@
+using System.Globalization;
+using System.IO;
+using Itarsh.Core.Model;
+using Itarsh.Core.Search;
+
+namespace Itarsh.Desktop.ViewModels;
+
+public sealed class SearchResultItem
+{
+    public SearchResultItem(SearchHit hit)
+    {
+        Entry = hit.Entry;
+        MatchField = hit.MatchField;
+    }
+
+    public CatalogEntry Entry { get; }
+
+    public MatchField MatchField { get; }
+
+    public string Name => Entry.Name;
+
+    public string Folder
+    {
+        get
+        {
+            var rootName = Path.GetFileName(Path.TrimEndingDirectorySeparator(Entry.RootPath));
+            rootName = string.IsNullOrEmpty(rootName) ? Entry.RootPath : rootName;
+
+            return string.IsNullOrEmpty(Entry.Folder)
+                ? rootName
+                : Path.Combine(rootName, Entry.Folder);
+        }
+    }
+
+    public string FullPath => Entry.FullPath;
+
+    public string Kind => string.IsNullOrEmpty(Entry.Extension)
+        ? "Archivo"
+        : Entry.Extension.ToUpperInvariant();
+
+    public string SizeText => FormatSize(Entry.SizeBytes);
+
+    public string ModifiedText => Entry.ModifiedUtc.ToLocalTime().ToString("dd/MM/yyyy HH:mm", CultureInfo.CurrentCulture);
+
+    public bool IsAvailable => Entry.RootAvailable;
+
+    public string StateText => Entry.RootAvailable ? "Disponible" : "Raíz no disponible";
+
+    public string MatchText => MatchField == MatchField.Name ? "nombre" : "ruta";
+
+    private static string FormatSize(long bytes)
+    {
+        string[] units = ["B", "KB", "MB", "GB", "TB"];
+        double value = bytes;
+        var unit = 0;
+
+        while (value >= 1024 && unit < units.Length - 1)
+        {
+            value /= 1024;
+            unit++;
+        }
+
+        return unit == 0
+            ? $"{bytes:N0} B"
+            : $"{value.ToString("N1", CultureInfo.CurrentCulture)} {units[unit]}";
+    }
+}

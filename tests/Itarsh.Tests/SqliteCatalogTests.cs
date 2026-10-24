@@ -1,0 +1,177 @@
+using Itarsh.Core.Model;
+using Itarsh.Core.Scanning;
+using Itarsh.Core.Search;
+using Xunit;
+
+namespace Itarsh.Tests;
+
+public sealed class SqliteCatalogTests
+{
+    [Fact]
+    public async Task AddRoot_IsIdempotentAndNormalizesPath()
+    {
+        using var catalog = new TempCatalog();
+        var folder = catalog.CreateFolder("biblioteca");
+
+        var first = await catalog.Store.AddRootAsync(folder! + Path.DirectorySeparatorChar);
+        var second = await catalog.Store.AddRootAsync(folder);
+
+        Assert.Equal(first.Id, second.Id);
+        Assert.Equal(folder, first.Path);
+        Assert.Single(await catalog.Store.GetRootsAsync());
+    }
+
+    [Fact]
+    public async Task ApplyScan_IndexesNewFiles()
+    {
+        using var catalog = new TempCatalog();
+        var root = await catalog.Store.AddRootAsync(catalog.CreateFolder("biblioteca"));
+
+        await ApplyAsync(catalog, root.Id,
+            TestFiles.File("Añoranzas del Sur.pdf"),
+            TestFiles.File("notas.txt"));
+
+        var page = await catalog.Search.SearchAsync(new SearchQuery { Text = "anor" });
+
+        var hit = Assert.Single(page.Hits);
+        Assert.Equal("Añoranzas del Sur.pdf", hit.Entry.Name);
+        Assert.Equal(MatchField.Name, hit.MatchField);
+    }
+
+    [Fact]
+    public async Task Search_IgnoresCaseAndMissingFiles()
+    {
+        using var catalog = new TempCatalog();
+        var root = await catalog.Store.AddRootAsync(catalog.CreateFolder("biblioteca"));
+
+        await ApplyAsync(catalog, root.Id, TestFiles.File("Informe.PDF"));
+
+        var byCase = await catalog.Search.SearchAsync(new SearchQuery { Text = "INFORME" });
+        Assert.Single(byCase.Hits);
+
+        await ApplyAsync(catalog, root.Id);
+
+        var afterMissing = await catalog.Search.SearchAsync(new SearchQuery { Text = "informe" });
+        Assert.Empty(afterMissing.Hits);
+    }
+
+    [Fact]
+    public async Task Search_FindsFragmentsInPath()
+    {
+        using var catalog = new TempCatalog();
+        var root = await catalog.Store.AddRootAsync(catalog.CreateFolder("biblioteca"));
+
+        await ApplyAsync(catalog, root.Id, TestFiles.File("subcarpeta/otro.pdf"));
+
+        var page = await catalog.Search.SearchAsync(new SearchQuery { Text = "subcarpeta" });
+
+        var hit = Assert.Single(page.Hits);
+        Assert.Equal(MatchField.Path, hit.MatchField);
+    }
+
+    [Fact]
+    public async Task Search_FiltersByExtensionAndRoot()
+    {
+        using var catalog = new TempCatalog();
+        var firstRoot = await catalog.Store.AddRootAsync(catalog.CreateFolder("primera"));
+        var secondRoot = await catalog.Store.AddRootAsync(catalog.CreateFolder("segunda"));
+
+        await ApplyAsync(catalog, firstRoot.Id, TestFiles.File("libro.pdf"), TestFiles.File("libro.epub"));
+        await ApplyAsync(catalog, secondRoot.Id, TestFiles.File("libro.pdf"));
+
+        var pdfs = await catalog.Search.SearchAsync(new SearchQuery
+        {
+            Text = "libro",
+            Extensions = ["pdf"]
+        });
+
+        Assert.Equal(2, pdfs.Hits.Count);
+        Assert.All(pdfs.Hits, hit => Assert.Equal("pdf", hit.Entry.Extension));
+
+        var second = await catalog.Search.SearchAsync(new SearchQuery
+        {
+            Text = "libro",
+            RootId = secondRoot.Id
+        });
+
+        Assert.Equal(secondRoot.Id, Assert.Single(second.Hits).Entry.RootId);
+    }
+
+    [Fact]
+    public async Task Search_ReportsMoreResultsWithoutCountingEverything()
+    {
+        using var catalog = new TempCatalog();
+        var root = await catalog.Store.AddRootAsync(catalog.CreateFolder("biblioteca"));
+
+        await ApplyAsync(catalog, root.Id,
+            TestFiles.File("a.pdf"),
+            TestFiles.File("b.pdf"),
+            TestFiles.File("c.pdf"));
+
+        var page = await catalog.Search.SearchAsync(new SearchQuery { Limit = 2 });
+
+        Assert.Equal(2, page.Hits.Count);
+        Assert.True(page.HasMore);
+
+        var next = await catalog.Search.SearchAsync(new SearchQuery { Limit = 2, Offset = 2 });
+        Assert.Single(next.Hits);
+        Assert.False(next.HasMore);
+    }
+
+    [Fact]
+    public async Task Search_RequiresAllTerms()
+    {
+        using var catalog = new TempCatalog();
+        var root = await catalog.Store.AddRootAsync(catalog.CreateFolder("biblioteca"));
+
+        await ApplyAsync(catalog, root.Id,
+            TestFiles.File("informe anual.pdf"),
+            TestFiles.File("informe mensual.pdf"));
+
+        var page = await catalog.Search.SearchAsync(new SearchQuery { Text = "informe anual" });
+
+        Assert.Equal("informe anual.pdf", Assert.Single(page.Hits).Entry.Name);
+    }
+
+    [Fact]
+    public async Task Search_FiltersByModifiedDate()
+    {
+        using var catalog = new TempCatalog();
+        var root = await catalog.Store.AddRootAsync(catalog.CreateFolder("biblioteca"));
+
+        await ApplyAsync(catalog, root.Id,
+            TestFiles.File("viejo.pdf", modifiedUtc: new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero)),
+            TestFiles.File("nuevo.pdf", modifiedUtc: new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero)));
+
+        var page = await catalog.Search.SearchAsync(new SearchQuery
+        {
+            ModifiedFrom = new DateTimeOffset(2025, 1, 1, 0, 0, 0, TimeSpan.Zero)
+        });
+
+        Assert.Equal("nuevo.pdf", Assert.Single(page.Hits).Entry.Name);
+    }
+
+    [Fact]
+    public async Task ApplyScan_UpdatesInPlaceAndKeepsIdentity()
+    {
+        using var catalog = new TempCatalog();
+        var root = await catalog.Store.AddRootAsync(catalog.CreateFolder("biblioteca"));
+
+        await ApplyAsync(catalog, root.Id, TestFiles.File("informe.pdf", size: 10, identity: "vol:1"));
+        var before = Assert.Single((await catalog.Search.SearchAsync(new SearchQuery { Text = "informe" })).Hits).Entry;
+
+        await ApplyAsync(catalog, root.Id, TestFiles.File("renombrado.pdf", size: 10, identity: "vol:1"));
+        var after = Assert.Single((await catalog.Search.SearchAsync(new SearchQuery { Text = "renombrado" })).Hits).Entry;
+
+        Assert.Equal(before.Id, after.Id);
+        Assert.Equal(before.ContentVersion, after.ContentVersion);
+        Assert.Empty((await catalog.Search.SearchAsync(new SearchQuery { Text = "informe" })).Hits);
+    }
+
+    private static async Task ApplyAsync(TempCatalog catalog, Guid rootId, params ScannedFile[] files)
+    {
+        var snapshot = await catalog.Store.LoadScanSnapshotAsync(rootId);
+        var plan = ScanPlanner.Plan(snapshot, files, complete: true);
+        await catalog.Store.ApplyScanAsync(rootId, plan, DateTimeOffset.UtcNow);
+    }
+}
