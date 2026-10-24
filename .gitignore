@@ -14,3 +14,7 @@ publish/
 
 # Documentos locales por ahora
 /Documentos/
+
+# Material de trabajo interno
+**/*prompts*.md
+/Assets/Branding/propuesta-*.md
