@@ -11,6 +11,9 @@ public sealed record ScanPlan
     /// <summary>Archivos que un escaneo completo confirmó como ausentes.</summary>
     public required IReadOnlyList<Guid> Missing { get; init; }
 
+    /// <summary>Identidades capturadas para registros que no cambiaron.</summary>
+    public IReadOnlyList<FileIdentityUpdate> IdentityUpdates { get; init; } = Array.Empty<FileIdentityUpdate>();
+
     public required int Unchanged { get; init; }
 
     public required int Found { get; init; }
@@ -23,6 +26,8 @@ public sealed record ScanPlan
     public int Updated => Changes.Count(change => change.Kind == ScanChangeKind.Updated);
 
     public int Renamed => Changes.Count(change => change.Kind == ScanChangeKind.Renamed);
+
+    public int Restored => Changes.Count(change => change.Kind == ScanChangeKind.Restored);
 
     public IReadOnlyList<string> AddedPaths =>
         Changes

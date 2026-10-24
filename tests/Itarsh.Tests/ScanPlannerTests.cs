@@ -1,3 +1,4 @@
+using Itarsh.Core.Model;
 using Itarsh.Core.Scanning;
 using Xunit;
 
@@ -92,6 +93,44 @@ public sealed class ScanPlannerTests
     }
 
     [Fact]
+    public void Plan_DoesNotMergeDifferentAccentsWithoutIdentity()
+    {
+        var existing = TestFiles.Existing("ano.pdf");
+
+        var plan = ScanPlanner.Plan([existing], [TestFiles.File("año.pdf")], complete: true);
+
+        Assert.Equal(ScanChangeKind.Added, Assert.Single(plan.Changes).Kind);
+        Assert.Equal(existing.Id, Assert.Single(plan.Missing));
+    }
+
+    [Fact]
+    public void Plan_DoesNotInferRenameFromSizeAndDate()
+    {
+        var existing = TestFiles.Existing("old.pdf", size: 120);
+        var unrelated = TestFiles.File("unrelated.bin", size: 120);
+
+        var plan = ScanPlanner.Plan([existing], [unrelated], complete: true);
+
+        var change = Assert.Single(plan.Changes);
+        Assert.Equal(ScanChangeKind.Added, change.Kind);
+        Assert.NotEqual(existing.Id, change.Id);
+        Assert.Equal(existing.Id, Assert.Single(plan.Missing));
+    }
+
+    [Fact]
+    public void Plan_PreservesIdWhenIdentityMovesPathAndAccentsChange()
+    {
+        var existing = TestFiles.Existing("ano.pdf", identity: "vol:9");
+        var moved = TestFiles.File("año.pdf", identity: "vol:9");
+
+        var plan = ScanPlanner.Plan([existing], [moved], complete: true);
+
+        var change = Assert.Single(plan.Changes);
+        Assert.Equal(ScanChangeKind.Renamed, change.Kind);
+        Assert.Equal(existing.Id, change.Id);
+    }
+
+    [Fact]
     public void Plan_DoesNotMergeAmbiguousIdentities()
     {
         var first = TestFiles.Existing("a/copia.pdf", identity: "vol:1");
@@ -120,13 +159,50 @@ public sealed class ScanPlannerTests
     }
 
     [Fact]
-    public void Plan_MatchesPathsIgnoringCaseAndDiacritics()
+    public void Plan_UpdatesStoredPathForCaseOnlyRename()
     {
-        var existing = TestFiles.Existing("Documentos/Añoranza.pdf");
+        var existing = TestFiles.Existing(Path.Combine("Documentos", "Añoranza.PDF"));
 
-        var plan = ScanPlanner.Plan([existing], [TestFiles.File("documentos/anoranza.PDF")], complete: true);
+        var plan = ScanPlanner.Plan(
+            [existing],
+            [TestFiles.File(Path.Combine("documentos", "AÑORANZA.pdf"))],
+            complete: true);
+
+        var change = Assert.Single(plan.Changes);
+        Assert.Equal(ScanChangeKind.Renamed, change.Kind);
+        Assert.Equal(existing.Id, change.Id);
+        Assert.Equal(0, change.ContentVersion);
+        Assert.Empty(plan.Missing);
+    }
+
+    [Fact]
+    public void Plan_RestoresMissingFileWithoutBumpingContentVersion()
+    {
+        var existing = TestFiles.Existing("libro.pdf", contentVersion: 7, state: EntryState.Missing);
+
+        var plan = ScanPlanner.Plan([existing], [TestFiles.File("libro.pdf")], complete: true);
+
+        var change = Assert.Single(plan.Changes);
+        Assert.Equal(ScanChangeKind.Restored, change.Kind);
+        Assert.Equal(existing.Id, change.Id);
+        Assert.Equal(7, change.ContentVersion);
+        Assert.Empty(plan.Missing);
+    }
+
+    [Fact]
+    public void Plan_RecordsIdentityCapturedForUnchangedFile()
+    {
+        var existing = TestFiles.Existing("libro.pdf");
+
+        var plan = ScanPlanner.Plan(
+            [existing],
+            [TestFiles.File("libro.pdf", identity: "vol:5")],
+            complete: true);
 
         Assert.Empty(plan.Changes);
         Assert.Equal(1, plan.Unchanged);
+        var update = Assert.Single(plan.IdentityUpdates);
+        Assert.Equal(existing.Id, update.Id);
+        Assert.Equal("vol:5", update.Identity);
     }
 }

@@ -19,14 +19,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private CancellationTokenSource? _searchCts;
     private string _searchText = string.Empty;
-    private CatalogRoot? _selectedRoot;
+    private RootFilterOption _selectedRootFilter = RootFilterOption.All;
+    private CatalogRoot? _selectedScanRoot;
     private TypeFilter _selectedTypeFilter;
     private SearchResultItem? _selectedResult;
     private string _statusMessage = "Listo.";
     private string _resultSummary = string.Empty;
     private bool _isScanning;
     private bool _isSearching;
+    private bool _isLoadingMore;
+    private bool _hasMore;
     private int _scannedFiles;
+    private int _queryVersion;
     private bool _suppressSearch;
     private bool _disposed;
 
@@ -37,13 +41,16 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _selectedTypeFilter = TypeFilters[0];
 
         AddRootCommand = new AsyncRelayCommand(AddRootAsync, () => !IsScanning);
-        ScanCommand = new AsyncRelayCommand(ScanSelectedRootAsync, () => !IsScanning && SelectedRoot is not null);
-        RefreshCommand = new RelayCommand(() => StartSearch(debounce: false));
+        ScanCommand = new AsyncRelayCommand(ScanSelectedAsync, () => !IsScanning && SelectedScanRoot is not null);
+        RefreshCommand = new AsyncRelayCommand(RefreshAsync);
+        LoadMoreCommand = new AsyncRelayCommand(LoadMoreAsync, () => CanLoadMore);
         OpenCommand = new RelayCommand(OpenSelected, () => SelectedResult is not null);
         RevealCommand = new RelayCommand(RevealSelected, () => SelectedResult is not null);
     }
 
     public ObservableCollection<CatalogRoot> Roots { get; } = [];
+
+    public ObservableCollection<RootFilterOption> RootFilters { get; } = [];
 
     public ObservableCollection<SearchResultItem> Results { get; } = [];
 
@@ -53,7 +60,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     public AsyncRelayCommand ScanCommand { get; }
 
-    public RelayCommand RefreshCommand { get; }
+    public AsyncRelayCommand RefreshCommand { get; }
+
+    public AsyncRelayCommand LoadMoreCommand { get; }
 
     public RelayCommand OpenCommand { get; }
 
@@ -71,21 +80,31 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    public CatalogRoot? SelectedRoot
+    public RootFilterOption SelectedRootFilter
     {
-        get => _selectedRoot;
+        get => _selectedRootFilter;
         set
         {
-            if (!SetProperty(ref _selectedRoot, value))
+            if (value is null || !SetProperty(ref _selectedRootFilter, value))
             {
                 return;
             }
 
-            ScanCommand.RaiseCanExecuteChanged();
-
             if (!_suppressSearch)
             {
                 StartSearch(debounce: false);
+            }
+        }
+    }
+
+    public CatalogRoot? SelectedScanRoot
+    {
+        get => _selectedScanRoot;
+        set
+        {
+            if (SetProperty(ref _selectedScanRoot, value))
+            {
+                ScanCommand.RaiseCanExecuteChanged();
             }
         }
     }
@@ -143,7 +162,37 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public bool IsSearching
     {
         get => _isSearching;
-        private set => SetProperty(ref _isSearching, value);
+        private set
+        {
+            if (SetProperty(ref _isSearching, value))
+            {
+                LoadMoreCommand.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public bool IsLoadingMore
+    {
+        get => _isLoadingMore;
+        private set
+        {
+            if (SetProperty(ref _isLoadingMore, value))
+            {
+                LoadMoreCommand.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public bool HasMore
+    {
+        get => _hasMore;
+        private set
+        {
+            if (SetProperty(ref _hasMore, value))
+            {
+                LoadMoreCommand.RaiseCanExecuteChanged();
+            }
+        }
     }
 
     public int ScannedFiles
@@ -152,17 +201,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref _scannedFiles, value);
     }
 
+    private bool CanLoadMore => HasMore && !IsSearching && !IsLoadingMore;
+
     public async Task InitializeAsync()
     {
         try
         {
-            await ReloadRootsAsync(null);
-            StartSearch(debounce: false);
-
-            if (Roots.Count == 0)
-            {
-                StatusMessage = "Agregá una carpeta para empezar a catalogar.";
-            }
+            await ReloadRootsAsync(scanRootId: null, filterRootId: null);
+            await StartSearchAsync(debounce: false);
         }
         catch (Exception exception)
         {
@@ -170,9 +216,49 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    public Task RefreshAsync() => StartSearchAsync(debounce: false);
+
+    public async Task LoadMoreAsync()
+    {
+        if (!CanLoadMore || _disposed)
+        {
+            return;
+        }
+
+        var version = _queryVersion;
+        var offset = Results.Count;
+        IsLoadingMore = true;
+
+        try
+        {
+            var page = await _catalog.SearchAsync(BuildQuery(offset), _lifetime.Token);
+
+            // Si cambió la consulta mientras se cargaba la página, se descarta.
+            if (version != _queryVersion || offset != Results.Count)
+            {
+                return;
+            }
+
+            Append(page.Hits);
+            HasMore = page.HasMore;
+            UpdateSummary(page.Elapsed);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception exception)
+        {
+            StatusMessage = $"No se pudieron cargar más resultados: {exception.Message}";
+        }
+        finally
+        {
+            IsLoadingMore = false;
+        }
+    }
+
     private async Task AddRootAsync()
     {
-        var path = _folderPicker.PickFolder(SelectedRoot?.Path);
+        var path = _folderPicker.PickFolder(SelectedScanRoot?.Path);
 
         if (string.IsNullOrWhiteSpace(path))
         {
@@ -182,7 +268,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         try
         {
             var root = await _catalog.AddRootAsync(path, _lifetime.Token);
-            await ReloadRootsAsync(root.Id);
+            await ReloadRootsAsync(root.Id, SelectedRootFilter.RootId);
             await ScanAsync(root);
         }
         catch (OperationCanceledException)
@@ -194,9 +280,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private async Task ScanSelectedRootAsync()
+    /// <summary>Escanea la carpeta elegida como destino, sin cambiar el filtro de resultados.</summary>
+    public async Task ScanSelectedAsync()
     {
-        if (SelectedRoot is { } root)
+        if (SelectedScanRoot is { } root)
         {
             await ScanAsync(root);
         }
@@ -219,13 +306,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             var report = await _catalog.ScanAsync(root.Id, progress, _lifetime.Token);
 
             StatusMessage = FormatReport(report);
-            await ReloadRootsAsync(root.Id);
-            StartSearch(debounce: false);
+            await ReloadRootsAsync(root.Id, SelectedRootFilter.RootId);
+            await StartSearchAsync(debounce: false);
         }
         catch (DirectoryNotFoundException exception)
         {
             StatusMessage = exception.Message;
-            await ReloadRootsAsync(root.Id);
+            await ReloadRootsAsync(root.Id, SelectedRootFilter.RootId);
         }
         catch (OperationCanceledException)
         {
@@ -254,6 +341,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             parts.Add($"{report.Renamed:N0} renombrados");
         }
 
+        if (report.Restored > 0)
+        {
+            parts.Add($"{report.Restored:N0} restaurados");
+        }
+
         if (report.Missing > 0)
         {
             parts.Add($"{report.Missing:N0} ausentes");
@@ -276,7 +368,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         return message;
     }
 
-    private async Task ReloadRootsAsync(Guid? selectId)
+    private async Task ReloadRootsAsync(Guid? scanRootId, Guid? filterRootId)
     {
         var roots = await _catalog.GetRootsAsync(_lifetime.Token);
         _suppressSearch = true;
@@ -289,7 +381,15 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 Roots.Add(root);
             }
 
-            SelectedRoot = Roots.FirstOrDefault(root => root.Id == selectId) ?? Roots.FirstOrDefault();
+            RootFilters.Clear();
+            RootFilters.Add(RootFilterOption.All);
+            foreach (var root in roots)
+            {
+                RootFilters.Add(RootFilterOption.From(root));
+            }
+
+            SelectedScanRoot = Roots.FirstOrDefault(root => root.Id == scanRootId) ?? Roots.FirstOrDefault();
+            SelectedRootFilter = RootFilters.FirstOrDefault(option => option.RootId == filterRootId) ?? RootFilters[0];
         }
         finally
         {
@@ -297,22 +397,33 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void StartSearch(bool debounce)
+    private SearchQuery BuildQuery(int offset) => new()
+    {
+        Text = SearchText,
+        RootId = SelectedRootFilter.RootId,
+        Extensions = SelectedTypeFilter.Extensions,
+        Offset = offset
+    };
+
+    private void StartSearch(bool debounce) => _ = StartSearchAsync(debounce);
+
+    private Task StartSearchAsync(bool debounce)
     {
         if (_disposed)
         {
-            return;
+            return Task.CompletedTask;
         }
+
+        var version = ++_queryVersion;
 
         _searchCts?.Cancel();
         _searchCts?.Dispose();
+        _searchCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
 
-        var cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-        _searchCts = cts;
-        _ = RunSearchAsync(debounce, cts.Token);
+        return RunSearchAsync(debounce, version, _searchCts.Token);
     }
 
-    private async Task RunSearchAsync(bool debounce, CancellationToken cancellationToken)
+    private async Task RunSearchAsync(bool debounce, int version, CancellationToken cancellationToken)
     {
         try
         {
@@ -321,27 +432,25 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 await Task.Delay(SearchDelay, cancellationToken);
             }
 
-            IsSearching = true;
-
-            var query = new SearchQuery
+            if (version != _queryVersion)
             {
-                Text = SearchText,
-                RootId = SelectedRoot?.Id,
-                Extensions = SelectedTypeFilter.Extensions
-            };
-
-            var page = await _catalog.SearchAsync(query, cancellationToken);
-            cancellationToken.ThrowIfCancellationRequested();
-
-            Results.Clear();
-            foreach (var hit in page.Hits)
-            {
-                Results.Add(new SearchResultItem(hit));
+                return;
             }
 
-            ResultSummary = page.HasMore
-                ? $"{page.Hits.Count:N0}+ resultados · {page.Elapsed.TotalMilliseconds:N0} ms"
-                : $"{page.Hits.Count:N0} resultados · {page.Elapsed.TotalMilliseconds:N0} ms";
+            IsSearching = true;
+            HasMore = false;
+            Results.Clear();
+
+            var page = await _catalog.SearchAsync(BuildQuery(offset: 0), cancellationToken);
+
+            if (version != _queryVersion || cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            Append(page.Hits);
+            HasMore = page.HasMore;
+            UpdateSummary(page.Elapsed);
 
             if (page.Hits.Count == 0 && string.IsNullOrWhiteSpace(SearchText))
             {
@@ -355,15 +464,33 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
         catch (Exception exception)
         {
-            StatusMessage = $"Error al buscar: {exception.Message}";
+            if (version == _queryVersion)
+            {
+                StatusMessage = $"Error al buscar: {exception.Message}";
+            }
         }
         finally
         {
-            if (!cancellationToken.IsCancellationRequested)
+            if (version == _queryVersion)
             {
                 IsSearching = false;
             }
         }
+    }
+
+    private void Append(IReadOnlyList<SearchHit> hits)
+    {
+        foreach (var hit in hits)
+        {
+            Results.Add(new SearchResultItem(hit));
+        }
+    }
+
+    private void UpdateSummary(TimeSpan elapsed)
+    {
+        ResultSummary = HasMore
+            ? $"{Results.Count:N0} resultados cargados · hay más · {elapsed.TotalMilliseconds:N0} ms"
+            : $"{Results.Count:N0} resultados · {elapsed.TotalMilliseconds:N0} ms";
     }
 
     private void OpenSelected()

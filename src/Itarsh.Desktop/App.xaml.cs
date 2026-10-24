@@ -18,7 +18,12 @@ public partial class App : Application
 
         try
         {
-            _factory = new SqliteConnectionFactory(SqliteCatalogOptions.Default);
+            var configuredPath = Environment.GetEnvironmentVariable("ITARSH_CATALOG_PATH");
+            var options = string.IsNullOrWhiteSpace(configuredPath)
+                ? SqliteCatalogOptions.Default
+                : SqliteCatalogOptions.ForFile(configuredPath);
+
+            _factory = new SqliteConnectionFactory(options);
 
             var store = new SqliteCatalogStore(_factory);
             await store.EnsureCreatedAsync();
@@ -27,6 +32,7 @@ public partial class App : Application
                 store,
                 new FileSystemEnumerator(),
                 new SqliteSearchService(_factory),
+                new WindowsFileIdentityReader(),
                 SystemClock.Instance);
 
             var viewModel = new MainViewModel(catalog, new FolderPickerService());

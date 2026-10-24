@@ -33,6 +33,19 @@ public interface IFileEnumerator
         CancellationToken cancellationToken = default);
 }
 
+/// <summary>
+/// Identidad nativa de archivo y volumen. Se usa sólo para reconocer movimientos
+/// y se consulta para archivos nuevos o sin identidad almacenada. En sistemas de
+/// archivos o ubicaciones donde no es fiable, devuelve un diccionario vacío.
+/// </summary>
+public interface IFileIdentityReader
+{
+    Task<IReadOnlyDictionary<string, string>> ReadIdentitiesAsync(
+        string rootPath,
+        IReadOnlyList<string> relativePaths,
+        CancellationToken cancellationToken = default);
+}
+
 public interface ISearchService
 {
     Task<SearchPage> SearchAsync(SearchQuery query, CancellationToken cancellationToken = default);

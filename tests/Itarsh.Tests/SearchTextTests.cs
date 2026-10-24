@@ -49,4 +49,20 @@ public sealed class SearchTextTests
     {
         Assert.Equal("100\\%\\_a\\\\b", SearchText.EscapeLike("100%_a\\b"));
     }
+
+    [Fact]
+    public void PathKey_IgnoresCaseButKeepsAccents()
+    {
+        Assert.Equal(SearchText.PathKey("Documentos/Añoranza.PDF"), SearchText.PathKey("documentos\\AÑORANZA.pdf"));
+        Assert.NotEqual(SearchText.PathKey("ano.pdf"), SearchText.PathKey("año.pdf"));
+    }
+
+    [Fact]
+    public void PathKey_UsesComposedUnicode()
+    {
+        var composed = "año.pdf";
+        var decomposed = composed.Normalize(System.Text.NormalizationForm.FormD);
+
+        Assert.Equal(SearchText.PathKey(composed), SearchText.PathKey(decomposed));
+    }
 }

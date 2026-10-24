@@ -28,3 +28,8 @@ BEGIN
 END;
 
 INSERT OR REPLACE INTO app_meta (key, value) VALUES ('fts5_trigram', '1');
+
+-- Migración de una base existente: indexar lo ya catalogado.
+INSERT INTO files_fts (rowid, name_folded, path_folded)
+SELECT rowid, name_folded, relative_path_folded
+  FROM files;

@@ -4,7 +4,7 @@
         Title="Itarsh"
         Width="1180"
         Height="760"
-        MinWidth="860"
+        MinWidth="960"
         MinHeight="520"
         Background="{StaticResource AppBackgroundBrush}"
         FontFamily="Segoe UI"
@@ -92,19 +92,26 @@
                     Margin="10,0,0,0" />
         </Grid>
 
-        <StackPanel Grid.Row="2"
-                    Orientation="Horizontal"
-                    Margin="0,0,0,12">
+        <Grid Grid.Row="2" Margin="0,0,0,12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
             <ComboBox ItemsSource="{Binding TypeFilters}"
                       SelectedItem="{Binding SelectedTypeFilter}"
                       DisplayMemberPath="Name"
-                      Width="170"
-                      Margin="0,0,10,0" />
-
-            <ComboBox ItemsSource="{Binding Roots}"
-                      SelectedItem="{Binding SelectedRoot}"
-                      Width="380"
+                      Width="150"
                       Margin="0,0,10,0"
+                      AutomationProperties.Name="Filtrar por tipo" />
+
+            <ComboBox Grid.Column="1"
+                      ItemsSource="{Binding RootFilters}"
+                      SelectedItem="{Binding SelectedRootFilter}"
+                      Width="280"
+                      ToolTip="Filtrar los resultados por carpeta"
                       AutomationProperties.Name="Filtrar por carpeta">
                 <ComboBox.ItemTemplate>
                     <DataTemplate>
@@ -113,24 +120,56 @@
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
-                            <TextBlock Text="{Binding DisplayName}"
+                            <TextBlock Text="{Binding Name}"
                                        FontWeight="SemiBold" />
                             <TextBlock Grid.Column="1"
                                        Text="{Binding Path}"
                                        Margin="8,0,0,0"
                                        Foreground="{StaticResource MutedBrush}"
                                        TextTrimming="CharacterEllipsis"
-                                       MaxWidth="210" />
+                                       MaxWidth="150" />
                         </Grid>
                     </DataTemplate>
                 </ComboBox.ItemTemplate>
             </ComboBox>
 
-            <TextBlock Text="Filtrar resultados por tipo y carpeta"
-                       VerticalAlignment="Center"
-                       FontSize="12"
-                       Foreground="{StaticResource MutedBrush}" />
-        </StackPanel>
+            <StackPanel Grid.Column="3" Orientation="Horizontal">
+                <TextBlock Text="Escanear:"
+                           VerticalAlignment="Center"
+                           Margin="0,0,8,0"
+                           FontSize="12"
+                           Foreground="{StaticResource MutedBrush}" />
+
+                <ComboBox ItemsSource="{Binding Roots}"
+                          SelectedItem="{Binding SelectedScanRoot}"
+                          Width="280"
+                          ToolTip="Elegir la carpeta que se va a actualizar"
+                          AutomationProperties.Name="Carpeta a escanear">
+                    <ComboBox.ItemTemplate>
+                        <DataTemplate>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="{Binding DisplayName}"
+                                           FontWeight="SemiBold" />
+                                <TextBlock Grid.Column="1"
+                                           Text="{Binding Path}"
+                                           Margin="8,0,0,0"
+                                           Foreground="{StaticResource MutedBrush}"
+                                           TextTrimming="CharacterEllipsis"
+                                           MaxWidth="160" />
+                            </Grid>
+                        </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                </ComboBox>
+
+                <Button Content="Escanear"
+                        Command="{Binding ScanCommand}"
+                        Margin="8,0,0,0" />
+            </StackPanel>
+        </Grid>
 
         <Border Grid.Row="3"
                 Background="{StaticResource SurfaceBrush}"
@@ -229,6 +268,11 @@
                            FontSize="12"
                            Foreground="{StaticResource MutedBrush}"
                            Visibility="{Binding IsScanning, Converter={StaticResource BoolToVisibility}}" />
+                <Button Content="Cargar más resultados"
+                        Command="{Binding LoadMoreCommand}"
+                        Margin="0,8,0,0"
+                        HorizontalAlignment="Right"
+                        Visibility="{Binding HasMore, Converter={StaticResource BoolToVisibility}}" />
             </StackPanel>
         </Grid>
     </Grid>

@@ -1,3 +1,5 @@
+using Itarsh.Core.Model;
+
 namespace Itarsh.Core.Scanning;
 
 /// <summary>
@@ -9,4 +11,5 @@ public sealed record ExistingFile(
     long SizeBytes,
     DateTimeOffset ModifiedUtc,
     long ContentVersion,
-    string? Identity);
+    string? Identity,
+    EntryState State);

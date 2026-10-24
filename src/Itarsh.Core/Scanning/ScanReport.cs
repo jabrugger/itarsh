@@ -7,6 +7,7 @@ public sealed record ScanReport(
     int Added,
     int Updated,
     int Renamed,
+    int Restored,
     int Missing,
     int Unchanged,
     IReadOnlyList<ScanError> Errors,

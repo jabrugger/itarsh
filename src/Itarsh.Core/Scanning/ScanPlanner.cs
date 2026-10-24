@@ -1,3 +1,4 @@
+using Itarsh.Core.Model;
 using Itarsh.Core.Text;
 
 namespace Itarsh.Core.Scanning;
@@ -5,11 +6,11 @@ namespace Itarsh.Core.Scanning;
 public static class ScanPlanner
 {
     /// <summary>
-    /// Compara el catálogo con lo observado. La ruta conserva el identificador.
-    /// Para un archivo que cambió de ubicación se usa la identidad de archivo y
-    /// volumen cuando identifica a un único registro y, si no está disponible,
-    /// tamaño y fecha de modificación únicos. Las coincidencias ambiguas no se
-    /// fusionan: se tratan como una baja y un alta.
+    /// Compara el catálogo con lo observado. La ruta (sin distinguir mayúsculas
+    /// pero conservando acentos) conserva el identificador. Un archivo que cambió
+    /// de ubicación sólo conserva su identificador cuando la identidad de archivo
+    /// y volumen lo confirma de forma única. Tamaño y fecha no son evidencia
+    /// suficiente y nunca se usan para fusionar registros.
     /// </summary>
     public static ScanPlan Plan(
         IReadOnlyList<ExistingFile> existing,
@@ -19,14 +20,14 @@ public static class ScanPlanner
         var byPath = new Dictionary<string, ExistingFile>(StringComparer.Ordinal);
         foreach (var entry in existing)
         {
-            byPath.TryAdd(SearchText.Fold(entry.RelativePath), entry);
+            byPath.TryAdd(SearchText.PathKey(entry.RelativePath), entry);
         }
 
         // Los registros que siguen en su ruta no pueden ser renombrados.
         var pathMatched = new HashSet<Guid>();
         foreach (var file in found)
         {
-            if (byPath.TryGetValue(SearchText.Fold(file.RelativePath), out var entry))
+            if (byPath.TryGetValue(SearchText.PathKey(file.RelativePath), out var entry))
             {
                 pathMatched.Add(entry.Id);
             }
@@ -40,30 +41,43 @@ public static class ScanPlanner
             .Where(group => group.Count() == 1)
             .ToDictionary(group => group.Key, group => group.Single(), StringComparer.Ordinal);
 
-        var uniqueSignatures = candidates
-            .GroupBy(entry => (entry.SizeBytes, entry.ModifiedUtc))
-            .Where(group => group.Count() == 1)
-            .ToDictionary(group => group.Key, group => group.Single());
-
-        var claimed = new HashSet<Guid>();
+        var claimed = new HashSet<Guid>(pathMatched);
+        var processed = new HashSet<Guid>();
         var changes = new List<ScanChange>();
+        var identityUpdates = new List<FileIdentityUpdate>();
         var unchanged = 0;
 
         foreach (var file in found)
         {
-            var foldedPath = SearchText.Fold(file.RelativePath);
+            var pathKey = SearchText.PathKey(file.RelativePath);
 
-            if (byPath.TryGetValue(foldedPath, out var samePath) && claimed.Add(samePath.Id))
+            if (byPath.TryGetValue(pathKey, out var samePath) && processed.Add(samePath.Id))
             {
-                var changed = samePath.SizeBytes != file.SizeBytes || samePath.ModifiedUtc != file.ModifiedUtc;
+                var contentChanged = samePath.SizeBytes != file.SizeBytes
+                    || samePath.ModifiedUtc != file.ModifiedUtc;
+                var pathChanged = !string.Equals(samePath.RelativePath, file.RelativePath, StringComparison.Ordinal);
 
-                if (changed)
+                if (contentChanged)
                 {
                     changes.Add(new ScanChange(ScanChangeKind.Updated, samePath.Id, file, samePath.ContentVersion + 1));
+                }
+                else if (pathChanged)
+                {
+                    changes.Add(new ScanChange(ScanChangeKind.Renamed, samePath.Id, file, samePath.ContentVersion));
+                }
+                else if (samePath.State == EntryState.Missing)
+                {
+                    changes.Add(new ScanChange(ScanChangeKind.Restored, samePath.Id, file, samePath.ContentVersion));
                 }
                 else
                 {
                     unchanged++;
+
+                    if (!string.IsNullOrEmpty(file.Identity)
+                        && !string.Equals(file.Identity, samePath.Identity, StringComparison.Ordinal))
+                    {
+                        identityUpdates.Add(new FileIdentityUpdate(samePath.Id, file.Identity));
+                    }
                 }
 
                 continue;
@@ -74,13 +88,6 @@ public static class ScanPlanner
                 && claimed.Add(renamed.Id))
             {
                 changes.Add(new ScanChange(ScanChangeKind.Renamed, renamed.Id, file, renamed.ContentVersion));
-                continue;
-            }
-
-            if (uniqueSignatures.TryGetValue((file.SizeBytes, file.ModifiedUtc), out var moved)
-                && claimed.Add(moved.Id))
-            {
-                changes.Add(new ScanChange(ScanChangeKind.Renamed, moved.Id, file, moved.ContentVersion));
                 continue;
             }
 
@@ -98,6 +105,7 @@ public static class ScanPlanner
         {
             Changes = changes,
             Missing = missing,
+            IdentityUpdates = identityUpdates,
             Unchanged = unchanged,
             Found = found.Count,
             Complete = complete

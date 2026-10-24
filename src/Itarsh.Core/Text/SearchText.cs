@@ -67,6 +67,25 @@ public static class SearchText
         return string.IsNullOrEmpty(extension) ? string.Empty : extension.TrimStart('.').ToLowerInvariant();
     }
 
+    /// <summary>
+    /// Clave de identidad de una ruta: no distingue mayúsculas pero conserva los
+    /// acentos. No se usa para buscar, sólo para reconocer el mismo archivo o la
+    /// misma carpeta. "ano.pdf" y "año.pdf" son rutas distintas.
+    /// </summary>
+    public static string PathKey(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        var normalized = value
+            .Replace('/', '\\')
+            .Normalize(NormalizationForm.FormC);
+
+        return normalized.ToUpperInvariant();
+    }
+
     /// <summary>Escapa comodines para usar el valor con LIKE ... ESCAPE '\'.</summary>
     public static string EscapeLike(string value) =>
         value.Replace("\\", "\\\\", StringComparison.Ordinal)

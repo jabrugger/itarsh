@@ -1,3 +1,4 @@
+using Itarsh.Core.Text;
 using Microsoft.Data.Sqlite;
 
 namespace Itarsh.Infrastructure.Sqlite;
@@ -9,12 +10,17 @@ namespace Itarsh.Infrastructure.Sqlite;
 /// </summary>
 public static class SqliteMigrator
 {
-    private sealed record Migration(int Version, string ResourceName, bool Optional);
+    private sealed record Migration(
+        int Version,
+        string? ResourceName,
+        bool Optional,
+        Action<SqliteConnection, SqliteTransaction>? Transform = null);
 
     private static readonly Migration[] Migrations =
     [
         new(1, "Itarsh.Infrastructure.Migrations.001_core.sql", Optional: false),
-        new(2, "Itarsh.Infrastructure.Migrations.002_search_fts.sql", Optional: true)
+        new(2, "Itarsh.Infrastructure.Migrations.002_search_fts.sql", Optional: true),
+        new(3, ResourceName: null, Optional: false, Transform: MigratePathKeys)
     ];
 
     public static void Migrate(SqliteConnectionFactory factory, Action<string>? warning = null)
@@ -98,10 +104,14 @@ public static class SqliteMigrator
 
     private static void Apply(SqliteConnection connection, Migration migration)
     {
-        var script = ReadScript(migration.ResourceName);
-
         using var transaction = connection.BeginTransaction();
-        Execute(connection, script, transaction);
+
+        if (migration.ResourceName is { } resourceName)
+        {
+            Execute(connection, ReadScript(resourceName), transaction);
+        }
+
+        migration.Transform?.Invoke(connection, transaction);
 
         using (var record = connection.CreateCommand())
         {
@@ -113,6 +123,82 @@ public static class SqliteMigrator
         }
 
         transaction.Commit();
+    }
+
+    /// <summary>
+    /// Migración 3: separa la identidad de ruta (sensible a acentos) del texto
+    /// plegado que se usa para buscar. Conserva todas las filas y recalcula la
+    /// clave de cada una antes de crear los índices únicos.
+    /// </summary>
+    private static void MigratePathKeys(SqliteConnection connection, SqliteTransaction transaction)
+    {
+        Execute(connection, """
+            DROP INDEX IF EXISTS ux_roots_path_folded;
+            DROP INDEX IF EXISTS ux_files_root_path;
+            ALTER TABLE roots ADD COLUMN path_key TEXT NULL;
+            ALTER TABLE files ADD COLUMN relative_path_key TEXT NULL;
+            """, transaction);
+
+        var roots = new List<(string Id, string Path)>();
+        using (var read = connection.CreateCommand())
+        {
+            read.Transaction = transaction;
+            read.CommandText = "SELECT id, path FROM roots;";
+            using var reader = read.ExecuteReader();
+
+            while (reader.Read())
+            {
+                roots.Add((reader.GetString(0), reader.GetString(1)));
+            }
+        }
+
+        using (var update = connection.CreateCommand())
+        {
+            update.Transaction = transaction;
+            update.CommandText = "UPDATE roots SET path_key = $key WHERE id = $id;";
+            var key = update.Add("$key", null);
+            var id = update.Add("$id", null);
+
+            foreach (var root in roots)
+            {
+                key.Value = SearchText.PathKey(root.Path);
+                id.Value = root.Id;
+                update.ExecuteNonQuery();
+            }
+        }
+
+        var files = new List<(string Id, string RelativePath)>();
+        using (var read = connection.CreateCommand())
+        {
+            read.Transaction = transaction;
+            read.CommandText = "SELECT id, relative_path FROM files;";
+            using var reader = read.ExecuteReader();
+
+            while (reader.Read())
+            {
+                files.Add((reader.GetString(0), reader.GetString(1)));
+            }
+        }
+
+        using (var update = connection.CreateCommand())
+        {
+            update.Transaction = transaction;
+            update.CommandText = "UPDATE files SET relative_path_key = $key WHERE id = $id;";
+            var key = update.Add("$key", null);
+            var id = update.Add("$id", null);
+
+            foreach (var file in files)
+            {
+                key.Value = SearchText.PathKey(file.RelativePath);
+                id.Value = file.Id;
+                update.ExecuteNonQuery();
+            }
+        }
+
+        Execute(connection, """
+            CREATE UNIQUE INDEX ux_roots_path_key ON roots (path_key);
+            CREATE UNIQUE INDEX ux_files_root_path_key ON files (root_id, relative_path_key);
+            """, transaction);
     }
 
     private static void CleanupOptional(SqliteConnection connection)

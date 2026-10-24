@@ -1,3 +1,4 @@
+using Itarsh.Core.Model;
 using Itarsh.Core.Scanning;
 using Itarsh.Core.Text;
 
@@ -31,7 +32,8 @@ internal static class TestFiles
         long size = 100,
         string? identity = null,
         long contentVersion = 0,
-        DateTimeOffset? modifiedUtc = null)
+        DateTimeOffset? modifiedUtc = null,
+        EntryState state = EntryState.Present)
     {
         var modified = modifiedUtc ?? new DateTimeOffset(2026, 10, 24, 12, 0, 0, TimeSpan.Zero);
 
@@ -41,6 +43,7 @@ internal static class TestFiles
             size,
             modified,
             contentVersion,
-            identity);
+            identity,
+            state);
     }
 }

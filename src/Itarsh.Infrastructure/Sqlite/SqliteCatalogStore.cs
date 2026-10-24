@@ -75,6 +75,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
     {
         var normalized = RootPath.Normalize(path);
         var folded = SearchText.Fold(normalized);
+        var pathKey = SearchText.PathKey(normalized);
         var createdUtc = DateTimeOffset.UtcNow;
 
         await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -84,7 +85,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
             using var connection = _factory.Open();
             using var transaction = connection.BeginTransaction();
 
-            var existing = FindRootByPath(connection, transaction, folded);
+            var existing = FindRootByPathKey(connection, transaction, pathKey);
 
             if (existing is not null)
             {
@@ -104,12 +105,13 @@ public sealed class SqliteCatalogStore : ICatalogStore
             {
                 command.Transaction = transaction;
                 command.CommandText = """
-                    INSERT INTO roots (id, path, path_folded, is_available, created_utc)
-                    VALUES ($id, $path, $path_folded, 1, $created);
+                    INSERT INTO roots (id, path, path_folded, path_key, is_available, created_utc)
+                    VALUES ($id, $path, $path_folded, $path_key, 1, $created);
                     """;
                 command.Add("$id", SqliteValues.Text(root.Id));
                 command.Add("$path", root.Path);
                 command.Add("$path_folded", folded);
+                command.Add("$path_key", pathKey);
                 command.Add("$created", SqliteValues.Text(root.CreatedUtc));
                 command.ExecuteNonQuery();
             }
@@ -130,7 +132,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
         command.CommandText = """
             SELECT id, path, volume_id, is_available, created_utc, last_scan_utc, last_full_scan_utc
               FROM roots
-             ORDER BY path_folded;
+             ORDER BY path_key;
             """;
 
         var roots = new List<CatalogRoot>();
@@ -183,7 +185,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
         using var connection = _factory.Open();
         using var command = connection.CreateCommand();
         command.CommandText = """
-            SELECT id, relative_path, size_bytes, modified_utc, content_version, identity
+            SELECT id, relative_path, size_bytes, modified_utc, content_version, identity, state
               FROM files
              WHERE root_id = $root;
             """;
@@ -200,7 +202,8 @@ public sealed class SqliteCatalogStore : ICatalogStore
                 reader.GetInt64(2),
                 SqliteValues.ParseDateTimeOffset(reader.GetString(3)),
                 reader.GetInt64(4),
-                reader.GetNullableString(5)));
+                reader.GetNullableString(5),
+                reader.GetString(6) == SqliteValues.StatePresent ? EntryState.Present : EntryState.Missing));
         }
 
         return entries;
@@ -236,6 +239,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
                         insert.Add("$root", SqliteValues.Text(rootId));
                         insert.Add("$path", file.RelativePath);
                         insert.Add("$path_folded", SearchText.Fold(file.RelativePath));
+                        insert.Add("$path_key", SearchText.PathKey(file.RelativePath));
                         insert.Add("$name", file.Name);
                         insert.Add("$name_folded", SearchText.Fold(file.Name));
                         insert.Add("$extension", file.Extension);
@@ -253,6 +257,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
                         update.Add("$id", SqliteValues.Text(change.Id));
                         update.Add("$path", file.RelativePath);
                         update.Add("$path_folded", SearchText.Fold(file.RelativePath));
+                        update.Add("$path_key", SearchText.PathKey(file.RelativePath));
                         update.Add("$name", file.Name);
                         update.Add("$name_folded", SearchText.Fold(file.Name));
                         update.Add("$extension", file.Extension);
@@ -265,6 +270,21 @@ public sealed class SqliteCatalogStore : ICatalogStore
                         await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                         update.Parameters.Clear();
                     }
+                }
+            }
+
+            using (var identity = connection.CreateCommand())
+            {
+                identity.Transaction = transaction;
+                identity.CommandText = "UPDATE files SET identity = $identity WHERE id = $id;";
+                var value = identity.Add("$identity", null);
+                var id = identity.Add("$id", null);
+
+                foreach (var update in plan.IdentityUpdates)
+                {
+                    value.Value = update.Identity;
+                    id.Value = SqliteValues.Text(update.Id);
+                    await identity.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 }
             }
 
@@ -307,16 +327,16 @@ public sealed class SqliteCatalogStore : ICatalogStore
         }
     }
 
-    private static CatalogRoot? FindRootByPath(SqliteConnection connection, SqliteTransaction transaction, string foldedPath)
+    private static CatalogRoot? FindRootByPathKey(SqliteConnection connection, SqliteTransaction transaction, string pathKey)
     {
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
             SELECT id, path, volume_id, is_available, created_utc, last_scan_utc, last_full_scan_utc
               FROM roots
-             WHERE path_folded = $folded;
+             WHERE path_key = $key;
             """;
-        command.Add("$folded", foldedPath);
+        command.Add("$key", pathKey);
 
         using var reader = command.ExecuteReader();
         return reader.Read() ? ReadRoot(reader) : null;
@@ -328,11 +348,11 @@ public sealed class SqliteCatalogStore : ICatalogStore
         command.Transaction = transaction;
         command.CommandText = """
             INSERT INTO files (
-                id, root_id, relative_path, relative_path_folded, name, name_folded,
+                id, root_id, relative_path, relative_path_folded, relative_path_key, name, name_folded,
                 extension, size_bytes, created_utc, modified_utc, observed_utc,
                 content_version, identity, state)
             VALUES (
-                $id, $root, $path, $path_folded, $name, $name_folded,
+                $id, $root, $path, $path_folded, $path_key, $name, $name_folded,
                 $extension, $size, $created, $modified, $observed,
                 $version, $identity, 'present');
             """;
@@ -347,6 +367,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
             UPDATE files
                SET relative_path = $path,
                    relative_path_folded = $path_folded,
+                   relative_path_key = $path_key,
                    name = $name,
                    name_folded = $name_folded,
                    extension = $extension,
