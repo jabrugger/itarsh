@@ -227,48 +227,79 @@ public sealed class SqliteCatalogStore : ICatalogStore
             using (var insert = CreateInsertCommand(connection, transaction))
             using (var update = CreateUpdateCommand(connection, transaction))
             {
+                var insertId = insert.Add("$id", null);
+                var insertRoot = insert.Add("$root", null);
+                var insertPath = insert.Add("$path", null);
+                var insertPathFolded = insert.Add("$path_folded", null);
+                var insertPathKey = insert.Add("$path_key", null);
+                var insertName = insert.Add("$name", null);
+                var insertNameFolded = insert.Add("$name_folded", null);
+                var insertExtension = insert.Add("$extension", null);
+                var insertSize = insert.Add("$size", null);
+                var insertCreated = insert.Add("$created", null);
+                var insertModified = insert.Add("$modified", null);
+                var insertObserved = insert.Add("$observed", observed);
+                var insertVersion = insert.Add("$version", null);
+                var insertIdentity = insert.Add("$identity", null);
+                insertRoot.Value = SqliteValues.Text(rootId);
+
+                var updateId = update.Add("$id", null);
+                var updatePath = update.Add("$path", null);
+                var updatePathFolded = update.Add("$path_folded", null);
+                var updatePathKey = update.Add("$path_key", null);
+                var updateName = update.Add("$name", null);
+                var updateNameFolded = update.Add("$name_folded", null);
+                var updateExtension = update.Add("$extension", null);
+                var updateSize = update.Add("$size", null);
+                var updateCreated = update.Add("$created", null);
+                var updateModified = update.Add("$modified", null);
+                var updateObserved = update.Add("$observed", observed);
+                var updateVersion = update.Add("$version", null);
+                var updateIdentity = update.Add("$identity", null);
+
                 foreach (var change in batch.Changes)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
 
                     var file = change.File;
+                    var pathFolded = SearchText.Fold(file.RelativePath);
+                    var pathKey = SearchText.PathKey(file.RelativePath);
+                    var nameFolded = SearchText.Fold(file.Name);
+                    var created = SqliteValues.Text(file.CreatedUtc);
+                    var modified = SqliteValues.Text(file.ModifiedUtc);
+                    var identity = (object?)file.Identity ?? DBNull.Value;
 
                     if (change.Kind == ScanChangeKind.Added)
                     {
-                        insert.Add("$id", SqliteValues.Text(change.Id));
-                        insert.Add("$root", SqliteValues.Text(rootId));
-                        insert.Add("$path", file.RelativePath);
-                        insert.Add("$path_folded", SearchText.Fold(file.RelativePath));
-                        insert.Add("$path_key", SearchText.PathKey(file.RelativePath));
-                        insert.Add("$name", file.Name);
-                        insert.Add("$name_folded", SearchText.Fold(file.Name));
-                        insert.Add("$extension", file.Extension);
-                        insert.Add("$size", file.SizeBytes);
-                        insert.Add("$created", SqliteValues.Text(file.CreatedUtc));
-                        insert.Add("$modified", SqliteValues.Text(file.ModifiedUtc));
-                        insert.Add("$observed", observed);
-                        insert.Add("$version", change.ContentVersion);
-                        insert.Add("$identity", file.Identity);
+                        insertId.Value = SqliteValues.Text(change.Id);
+                        insertPath.Value = file.RelativePath;
+                        insertPathFolded.Value = pathFolded;
+                        insertPathKey.Value = pathKey;
+                        insertName.Value = file.Name;
+                        insertNameFolded.Value = nameFolded;
+                        insertExtension.Value = file.Extension;
+                        insertSize.Value = file.SizeBytes;
+                        insertCreated.Value = created;
+                        insertModified.Value = modified;
+                        insertVersion.Value = change.ContentVersion;
+                        insertIdentity.Value = identity;
                         await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                        insert.Parameters.Clear();
                     }
                     else
                     {
-                        update.Add("$id", SqliteValues.Text(change.Id));
-                        update.Add("$path", file.RelativePath);
-                        update.Add("$path_folded", SearchText.Fold(file.RelativePath));
-                        update.Add("$path_key", SearchText.PathKey(file.RelativePath));
-                        update.Add("$name", file.Name);
-                        update.Add("$name_folded", SearchText.Fold(file.Name));
-                        update.Add("$extension", file.Extension);
-                        update.Add("$size", file.SizeBytes);
-                        update.Add("$created", SqliteValues.Text(file.CreatedUtc));
-                        update.Add("$modified", SqliteValues.Text(file.ModifiedUtc));
-                        update.Add("$observed", observed);
-                        update.Add("$version", change.ContentVersion);
-                        update.Add("$identity", file.Identity);
+                        updateId.Value = SqliteValues.Text(change.Id);
+                        updatePath.Value = file.RelativePath;
+                        updatePathFolded.Value = pathFolded;
+                        updatePathKey.Value = pathKey;
+                        updateName.Value = file.Name;
+                        updateNameFolded.Value = nameFolded;
+                        updateExtension.Value = file.Extension;
+                        updateSize.Value = file.SizeBytes;
+                        updateCreated.Value = created;
+                        updateModified.Value = modified;
+                        updateVersion.Value = change.ContentVersion;
+                        updateIdentity.Value = identity;
                         await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                        update.Parameters.Clear();
                     }
                 }
             }

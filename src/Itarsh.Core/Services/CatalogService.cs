@@ -83,7 +83,9 @@ public sealed class CatalogService
         Stopwatch started,
         CancellationToken cancellationToken)
     {
-        var planner = new ScanPlanner(snapshot);
+        var planner = new ScanPlanner(
+            snapshot,
+            relativePath => File.Exists(RootPath.Combine(root.Path, relativePath)));
         var knownIdentities = KnownIdentityPaths(snapshot);
         var errors = new List<ScanError>();
         var observedUtc = _clock.UtcNow;

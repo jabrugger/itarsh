@@ -133,7 +133,7 @@ finally
 static async Task InsertSyntheticAsync(SqliteCatalogStore store, Guid rootId, int totalFiles)
 {
     const int batchSize = 500;
-    var planner = new ScanPlanner(await store.LoadScanSnapshotAsync(rootId));
+    var planner = new ScanPlanner(await store.LoadScanSnapshotAsync(rootId), _ => false);
     var now = DateTimeOffset.UtcNow;
 
     for (var start = 0; start < totalFiles; start += batchSize)

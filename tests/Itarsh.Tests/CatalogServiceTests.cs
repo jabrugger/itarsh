@@ -3,6 +3,7 @@ using Itarsh.Core.Scanning;
 using Itarsh.Core.Search;
 using Itarsh.Core.Services;
 using Itarsh.Infrastructure.FileSystem;
+using System.Diagnostics;
 using Xunit;
 
 namespace Itarsh.Tests;
@@ -306,6 +307,38 @@ public sealed class CatalogServiceTests
     }
 
     [Fact]
+    public async Task Rescan_HardLinkDoesNotStealIdFromExistingFile()
+    {
+        using var catalog = new TempCatalog();
+        var folder = catalog.CreateFolder("biblioteca");
+        var alfa = catalog.WriteFile("biblioteca/alfa.pdf", "contenido");
+        var beta = Path.Combine(folder, "beta.pdf");
+
+        var service = CreateService(catalog);
+        var root = await service.AddRootAsync(folder);
+        await service.ScanAsync(root.Id);
+
+        var before = Assert.Single((await service.SearchAsync(new SearchQuery { Text = "alfa" })).Hits).Entry;
+
+        if (!TryCreateHardLink(beta, alfa))
+        {
+            return;
+        }
+
+        var report = await service.ScanAsync(root.Id);
+
+        Assert.Equal(1, report.Added);
+        Assert.Equal(0, report.Renamed);
+        Assert.Equal(0, report.Missing);
+
+        var alfaAfter = Assert.Single((await service.SearchAsync(new SearchQuery { Text = "alfa" })).Hits).Entry;
+        var betaEntry = Assert.Single((await service.SearchAsync(new SearchQuery { Text = "beta" })).Hits).Entry;
+
+        Assert.Equal(before.Id, alfaAfter.Id);
+        Assert.NotEqual(before.Id, betaEntry.Id);
+    }
+
+    [Fact]
     public async Task Scan_CatalogsFilesThatDifferOnlyByAccents()
     {
         using var catalog = new TempCatalog();
@@ -383,6 +416,34 @@ public sealed class CatalogServiceTests
 
         var hit = Assert.Single((await service.SearchAsync(new SearchQuery { Text = "libro" })).Hits);
         Assert.False(hit.Entry.RootAvailable);
+    }
+
+    private static bool TryCreateHardLink(string link, string target)
+    {
+        try
+        {
+            var startInfo = new ProcessStartInfo("cmd.exe", $"/c mklink /H \"{link}\" \"{target}\"")
+            {
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+
+            using var process = Process.Start(startInfo);
+
+            if (process is null)
+            {
+                return false;
+            }
+
+            process.WaitForExit();
+            return process.ExitCode == 0 && File.Exists(link);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     private static CatalogService CreateService(

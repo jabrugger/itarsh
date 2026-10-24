@@ -18,6 +18,12 @@ public sealed class SqliteSearchService : ISearchService
     private const int FtsUnavailable = 0;
     private const int FtsAvailable = 1;
 
+    private const string EntryProjection = """
+        f.id, f.root_id, r.path AS root_path, r.is_available AS root_available,
+        f.relative_path, f.name, f.extension, f.size_bytes, f.created_utc,
+        f.modified_utc, f.observed_utc, f.content_version, f.identity, f.state
+        """;
+
     private readonly SqliteConnectionFactory _factory;
     private int _ftsState = FtsUnknown;
 
@@ -112,23 +118,28 @@ public sealed class SqliteSearchService : ISearchService
 
         var nameMatch = tokens.Count == 0 ? "1" : $"({string.Join(" AND ", nameConditions)})";
 
-        var cursorCondition = "1";
+        var cursorConditionRanked = "1";
+        var cursorConditionSimple = "1";
 
         if (query.Cursor is { } cursor)
         {
             if (query.Sort == SearchSort.ModifiedDesc)
             {
-                cursorCondition =
+                cursorConditionRanked =
                     "(modified_utc < $cursor_modified OR (modified_utc = $cursor_modified AND id > $cursor_id))";
+                cursorConditionSimple =
+                    "(f.modified_utc < $cursor_modified OR (f.modified_utc = $cursor_modified AND f.id > $cursor_id))";
                 parameters["$cursor_modified"] = SqliteValues.Text(cursor.ModifiedUtc);
             }
             else
             {
-                cursorCondition = """
+                cursorConditionRanked = """
                     (in_name > $cursor_in_name
                      OR (in_name = $cursor_in_name AND name_folded > $cursor_name)
                      OR (in_name = $cursor_in_name AND name_folded = $cursor_name AND id > $cursor_id))
                     """;
+                cursorConditionSimple =
+                    "(f.name_folded > $cursor_name OR (f.name_folded = $cursor_name AND f.id > $cursor_id))";
                 parameters["$cursor_in_name"] = cursor.MatchedName ? 0 : 1;
                 parameters["$cursor_name"] = cursor.NameFolded;
             }
@@ -136,29 +147,54 @@ public sealed class SqliteSearchService : ISearchService
             parameters["$cursor_id"] = SqliteValues.Text(cursor.Id);
         }
 
-        var order = query.Sort == SearchSort.ModifiedDesc
+        var orderRanked = query.Sort == SearchSort.ModifiedDesc
             ? "modified_utc DESC, id"
             : "in_name, name_folded, id";
 
-        var sql = $"""
-            WITH filtered AS (
-                SELECT f.id, f.root_id, r.path AS root_path, r.is_available AS root_available,
-                       f.relative_path, f.name, f.extension, f.size_bytes, f.created_utc,
-                       f.modified_utc, f.observed_utc, f.content_version, f.identity, f.state,
-                       CASE WHEN {nameMatch} THEN 0 ELSE 1 END AS in_name,
-                       f.name_folded
+        var orderSimple = query.Sort == SearchSort.ModifiedDesc
+            ? "f.modified_utc DESC, f.id"
+            : "f.name_folded, f.id";
+
+        string sql;
+
+        if (tokens.Count == 0)
+        {
+            // Sin texto no hace falta calcular la prioridad nombre/ruta: el
+            // recorrido por (name_folded, id) puede resolverse con el índice.
+            var cursorFilter = cursorConditionSimple == "1"
+                ? string.Empty
+                : $"AND {cursorConditionSimple}";
+
+            sql = $"""
+                SELECT {EntryProjection}, 0 AS in_name
                   FROM files f
                   JOIN roots r ON r.id = f.root_id
                  WHERE {string.Join(" AND ", filters)}
-            )
-            SELECT id, root_id, root_path, root_available, relative_path, name, extension,
-                   size_bytes, created_utc, modified_utc, observed_utc,
-                   content_version, identity, state, in_name
-              FROM filtered
-             WHERE {cursorCondition}
-             ORDER BY {order}
-             LIMIT $take;
-            """;
+                       {cursorFilter}
+                 ORDER BY {orderSimple}
+                 LIMIT $take;
+                """;
+        }
+        else
+        {
+            sql = $"""
+                WITH filtered AS (
+                    SELECT {EntryProjection},
+                           CASE WHEN {nameMatch} THEN 0 ELSE 1 END AS in_name,
+                           f.name_folded
+                      FROM files f
+                      JOIN roots r ON r.id = f.root_id
+                     WHERE {string.Join(" AND ", filters)}
+                )
+                SELECT id, root_id, root_path, root_available, relative_path, name, extension,
+                       size_bytes, created_utc, modified_utc, observed_utc,
+                       content_version, identity, state, in_name
+                  FROM filtered
+                 WHERE {cursorConditionRanked}
+                 ORDER BY {orderRanked}
+                 LIMIT $take;
+                """;
+        }
 
         using var command = connection.CreateCommand();
         command.CommandText = sql;

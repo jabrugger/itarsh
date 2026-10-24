@@ -190,6 +190,24 @@ public sealed class ScanPlannerTests
     }
 
     [Fact]
+    public void Plan_DoesNotReuseIdForHardLinkWhenOldPathStillExists()
+    {
+        var existing = TestFiles.Existing("alfa.pdf", identity: "vol:1");
+        var planner = new ScanPlanner([existing], path => path == "alfa.pdf");
+
+        var firstBatch = planner.PlanBatch([TestFiles.File("beta.pdf", identity: "vol:1")]);
+        var secondBatch = planner.PlanBatch([TestFiles.File("alfa.pdf", identity: "vol:1")]);
+
+        var added = Assert.Single(firstBatch.Changes);
+        Assert.Equal(ScanChangeKind.Added, added.Kind);
+        Assert.NotEqual(existing.Id, added.Id);
+
+        Assert.Empty(secondBatch.Changes);
+        Assert.Equal(1, secondBatch.Unchanged);
+        Assert.Empty(planner.Complete(complete: true));
+    }
+
+    [Fact]
     public void Plan_RecordsIdentityCapturedForUnchangedFile()
     {
         var existing = TestFiles.Existing("libro.pdf");

@@ -226,7 +226,7 @@ public sealed class SqliteCatalogTests
     private static async Task ApplyAsync(TempCatalog catalog, Guid rootId, params ScannedFile[] files)
     {
         var snapshot = await catalog.Store.LoadScanSnapshotAsync(rootId);
-        var planner = new ScanPlanner(snapshot);
+        var planner = new ScanPlanner(snapshot, _ => false);
         var batch = planner.PlanBatch(files);
         var observed = DateTimeOffset.UtcNow;
 

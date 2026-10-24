@@ -17,10 +17,12 @@ public sealed class ScanPlanner
     private readonly Dictionary<string, ExistingFile> _byPath = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ExistingFile> _uniqueIdentities;
     private readonly HashSet<Guid> _processed = new();
+    private readonly Func<string, bool> _oldPathExists;
 
-    public ScanPlanner(IReadOnlyList<ExistingFile> existing)
+    public ScanPlanner(IReadOnlyList<ExistingFile> existing, Func<string, bool> oldPathExists)
     {
         _existing = existing;
+        _oldPathExists = oldPathExists;
 
         foreach (var entry in existing)
         {
@@ -78,6 +80,7 @@ public sealed class ScanPlanner
 
             if (!string.IsNullOrEmpty(file.Identity)
                 && _uniqueIdentities.TryGetValue(file.Identity, out var renamed)
+                && !_oldPathExists(renamed.RelativePath)
                 && _processed.Add(renamed.Id))
             {
                 changes.Add(new ScanChange(ScanChangeKind.Renamed, renamed.Id, file, renamed.ContentVersion));
@@ -105,9 +108,10 @@ public sealed class ScanPlanner
     public static ScanPlan Plan(
         IReadOnlyList<ExistingFile> existing,
         IReadOnlyList<ScannedFile> found,
-        bool complete)
+        bool complete,
+        Func<string, bool>? oldPathExists = null)
     {
-        var planner = new ScanPlanner(existing);
+        var planner = new ScanPlanner(existing, oldPathExists ?? (_ => false));
         var batch = planner.PlanBatch(found);
 
         return new ScanPlan

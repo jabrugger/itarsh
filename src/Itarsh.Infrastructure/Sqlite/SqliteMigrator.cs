@@ -20,7 +20,8 @@ public static class SqliteMigrator
     [
         new(1, "Itarsh.Infrastructure.Migrations.001_core.sql", Optional: false),
         new(2, "Itarsh.Infrastructure.Migrations.002_search_fts.sql", Optional: true),
-        new(3, ResourceName: null, Optional: false, Transform: MigratePathKeys)
+        new(3, ResourceName: null, Optional: false, Transform: MigratePathKeys),
+        new(4, "Itarsh.Infrastructure.Migrations.004_name_order_index.sql", Optional: false)
     ];
 
     public static void Migrate(SqliteConnectionFactory factory, Action<string>? warning = null)
