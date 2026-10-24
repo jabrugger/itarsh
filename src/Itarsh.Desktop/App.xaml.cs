@@ -30,9 +30,8 @@ public partial class App : Application
 
             var catalog = new CatalogService(
                 store,
-                new FileSystemEnumerator(),
+                new FileSystemEnumerator(new WindowsFileIdentityReader()),
                 new SqliteSearchService(_factory),
-                new WindowsFileIdentityReader(),
                 SystemClock.Instance);
 
             var viewModel = new MainViewModel(catalog, new FolderPickerService());

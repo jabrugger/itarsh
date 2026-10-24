@@ -80,21 +80,24 @@ public sealed class SqliteSearchService : ISearchService
             parameters["$modified_to"] = SqliteValues.Text(modifiedTo);
         }
 
-        var useFts = ftsAvailable && tokens.Count > 0 && tokens.All(token => token.Length >= 3);
+        var ftsTokens = tokens.Where(token => token.Length >= 3).ToArray();
+        var shortTokens = tokens.Where(token => token.Length < 3).ToArray();
+        var useFts = ftsAvailable && ftsTokens.Length > 0;
 
         if (useFts)
         {
             filters.Add("f.rowid IN (SELECT rowid FROM files_fts WHERE files_fts MATCH $match)");
-            parameters["$match"] = BuildMatch(tokens);
+            parameters["$match"] = BuildMatch(ftsTokens);
         }
-        else
+
+        // Los términos cortos no se pueden resolver con trigram: se aplican
+        // como LIKE sólo a las filas que ya filtró FTS, o a toda la tabla si
+        // la consulta está compuesta únicamente por términos de 1 o 2 letras.
+        foreach (var token in useFts ? shortTokens : tokens)
         {
-            for (var index = 0; index < tokens.Count; index++)
-            {
-                var name = $"$token{index}";
-                parameters[name] = $"%{SearchText.EscapeLike(tokens[index])}%";
-                filters.Add($"(f.name_folded LIKE {name} ESCAPE '\\' OR f.relative_path_folded LIKE {name} ESCAPE '\\')");
-            }
+            var name = $"$token{parameters.Count}";
+            parameters[name] = $"%{SearchText.EscapeLike(token)}%";
+            filters.Add($"(f.name_folded LIKE {name} ESCAPE '\\' OR f.relative_path_folded LIKE {name} ESCAPE '\\')");
         }
 
         // Las coincidencias en el nombre se muestran antes que las de la ruta.
@@ -109,20 +112,52 @@ public sealed class SqliteSearchService : ISearchService
 
         var nameMatch = tokens.Count == 0 ? "1" : $"({string.Join(" AND ", nameConditions)})";
 
+        var cursorCondition = "1";
+
+        if (query.Cursor is { } cursor)
+        {
+            if (query.Sort == SearchSort.ModifiedDesc)
+            {
+                cursorCondition =
+                    "(modified_utc < $cursor_modified OR (modified_utc = $cursor_modified AND id > $cursor_id))";
+                parameters["$cursor_modified"] = SqliteValues.Text(cursor.ModifiedUtc);
+            }
+            else
+            {
+                cursorCondition = """
+                    (in_name > $cursor_in_name
+                     OR (in_name = $cursor_in_name AND name_folded > $cursor_name)
+                     OR (in_name = $cursor_in_name AND name_folded = $cursor_name AND id > $cursor_id))
+                    """;
+                parameters["$cursor_in_name"] = cursor.MatchedName ? 0 : 1;
+                parameters["$cursor_name"] = cursor.NameFolded;
+            }
+
+            parameters["$cursor_id"] = SqliteValues.Text(cursor.Id);
+        }
+
         var order = query.Sort == SearchSort.ModifiedDesc
-            ? "f.modified_utc DESC, f.id"
-            : $"CASE WHEN {nameMatch} THEN 0 ELSE 1 END, f.name_folded, f.id";
+            ? "modified_utc DESC, id"
+            : "in_name, name_folded, id";
 
         var sql = $"""
-            SELECT f.id, f.root_id, r.path, r.is_available, f.relative_path, f.name, f.extension,
-                   f.size_bytes, f.created_utc, f.modified_utc, f.observed_utc,
-                   f.content_version, f.identity, f.state,
-                   CASE WHEN {nameMatch} THEN 1 ELSE 0 END AS in_name
-              FROM files f
-              JOIN roots r ON r.id = f.root_id
-             WHERE {string.Join(" AND ", filters)}
+            WITH filtered AS (
+                SELECT f.id, f.root_id, r.path AS root_path, r.is_available AS root_available,
+                       f.relative_path, f.name, f.extension, f.size_bytes, f.created_utc,
+                       f.modified_utc, f.observed_utc, f.content_version, f.identity, f.state,
+                       CASE WHEN {nameMatch} THEN 0 ELSE 1 END AS in_name,
+                       f.name_folded
+                  FROM files f
+                  JOIN roots r ON r.id = f.root_id
+                 WHERE {string.Join(" AND ", filters)}
+            )
+            SELECT id, root_id, root_path, root_available, relative_path, name, extension,
+                   size_bytes, created_utc, modified_utc, observed_utc,
+                   content_version, identity, state, in_name
+              FROM filtered
+             WHERE {cursorCondition}
              ORDER BY {order}
-             LIMIT $take OFFSET $offset;
+             LIMIT $take;
             """;
 
         using var command = connection.CreateCommand();
@@ -134,7 +169,6 @@ public sealed class SqliteSearchService : ISearchService
         }
 
         command.Add("$take", query.Limit + 1);
-        command.Add("$offset", query.Offset);
 
         var hits = new List<SearchHit>(query.Limit + 1);
         using var reader = command.ExecuteReader();
@@ -151,7 +185,19 @@ public sealed class SqliteSearchService : ISearchService
             hits.RemoveAt(hits.Count - 1);
         }
 
-        return new SearchPage(hits, hasMore, stopwatch.Elapsed);
+        SearchCursor? nextCursor = null;
+
+        if (hasMore && hits.Count > 0)
+        {
+            var last = hits[^1];
+            nextCursor = new SearchCursor(
+                last.MatchField == MatchField.Name,
+                SearchText.Fold(last.Entry.Name),
+                last.Entry.ModifiedUtc,
+                last.Entry.Id);
+        }
+
+        return new SearchPage(hits, hasMore, nextCursor, stopwatch.Elapsed);
     }
 
     private static SearchHit ReadHit(SqliteDataReader reader)
@@ -174,7 +220,7 @@ public sealed class SqliteSearchService : ISearchService
             State = reader.GetString(13) == SqliteValues.StatePresent ? EntryState.Present : EntryState.Missing
         };
 
-        var matchField = reader.GetInt64(14) == 1 ? MatchField.Name : MatchField.Path;
+        var matchField = reader.GetInt64(14) == 0 ? MatchField.Name : MatchField.Path;
         return new SearchHit(entry, matchField);
     }
 

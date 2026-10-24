@@ -1,15 +1,14 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using Itarsh.Core.Abstractions;
-using Itarsh.Core.Model;
 using Microsoft.Win32.SafeHandles;
 
 namespace Itarsh.Infrastructure.FileSystem;
 
 /// <summary>
-/// Identidad nativa de archivo y volumen en Windows (NTFS o ReFS locales).
-/// Devuelve la identidad sólo cuando el sistema de archivos la mantiene estable
-/// entre renombrados; en unidades de red, FAT/exFAT o ante errores de acceso se
-/// omite, y el escaneo trata el archivo nuevo sin fusionarlo.
+/// Identidad nativa de archivo y volumen en Windows. Usa FILE_ID_INFO (128 bits),
+/// que es estable en NTFS y ReFS locales. Devuelve null en unidades de red,
+/// FAT/exFAT, o cuando no puede leerla; en esos casos el escaneo no fusiona.
 /// </summary>
 public sealed class WindowsFileIdentityReader : IFileIdentityReader
 {
@@ -19,82 +18,72 @@ public sealed class WindowsFileIdentityReader : IFileIdentityReader
     private const uint ShareDelete = 0x00000004;
     private const uint OpenExisting = 3;
     private const uint FileFlagBackupSemantics = 0x02000000;
+    private const int FileIdInfoClass = 18;
 
-    public Task<IReadOnlyDictionary<string, string>> ReadIdentitiesAsync(
-        string rootPath,
-        IReadOnlyList<string> relativePaths,
-        CancellationToken cancellationToken = default) =>
-        Task.Run(() => ReadIdentities(rootPath, relativePaths, cancellationToken), cancellationToken);
+    private readonly ConcurrentDictionary<string, bool> _volumeSupport =
+        new(StringComparer.OrdinalIgnoreCase);
 
-    private static IReadOnlyDictionary<string, string> ReadIdentities(
-        string rootPath,
-        IReadOnlyList<string> relativePaths,
-        CancellationToken cancellationToken)
+    public string? TryGetIdentity(string fullPath)
     {
-        var identities = new Dictionary<string, string>(StringComparer.Ordinal);
-
-        if (!OperatingSystem.IsWindows() || relativePaths.Count == 0)
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(fullPath))
         {
-            return identities;
+            return null;
         }
 
-        var root = RootPath.Normalize(rootPath);
+        string? volume;
 
-        if (!SupportsStableIdentity(root))
+        try
         {
-            return identities;
+            volume = Path.GetPathRoot(fullPath);
+        }
+        catch (ArgumentException)
+        {
+            return null;
         }
 
-        foreach (var relativePath in relativePaths)
+        if (string.IsNullOrEmpty(volume) || !_volumeSupport.GetOrAdd(volume, SupportsStableIdentity))
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var fullPath = RootPath.Combine(root, relativePath);
-
-            using var handle = CreateFileW(
-                fullPath,
-                FileReadAttributes,
-                ShareRead | ShareWrite | ShareDelete,
-                IntPtr.Zero,
-                OpenExisting,
-                FileFlagBackupSemantics,
-                IntPtr.Zero);
-
-            if (handle.IsInvalid)
-            {
-                continue;
-            }
-
-            if (GetFileInformationByHandle(handle, out var information))
-            {
-                identities[relativePath] =
-                    $"{information.VolumeSerialNumber:x8}:{information.FileIndexHigh:x8}{information.FileIndexLow:x8}";
-            }
+            return null;
         }
 
-        return identities;
+        using var handle = CreateFileW(
+            fullPath,
+            FileReadAttributes,
+            ShareRead | ShareWrite | ShareDelete,
+            IntPtr.Zero,
+            OpenExisting,
+            FileFlagBackupSemantics,
+            IntPtr.Zero);
+
+        if (handle.IsInvalid)
+        {
+            return null;
+        }
+
+        var size = (uint)Marshal.SizeOf<FileIdInfo>();
+
+        if (!GetFileInformationByHandleEx(handle, FileIdInfoClass, out var information, size))
+        {
+            return null;
+        }
+
+        return $"{information.VolumeSerialNumber:x16}:{information.FileId.LowPart:x16}{information.FileId.HighPart:x16}";
     }
 
     /// <summary>
-    /// La identidad es estable en NTFS y ReFS locales. En FAT/exFAT cambia con el
-    /// renombrado y en SMB depende del servidor, así que no se usa para fusionar.
+    /// FILE_ID_INFO es confiable en NTFS y ReFS locales. En FAT/exFAT el
+    /// identificador cambia con el renombrado; en SMB depende del servidor.
     /// </summary>
-    private static bool SupportsStableIdentity(string rootPath)
+    private static bool SupportsStableIdentity(string volumeRoot)
     {
-        if (rootPath.StartsWith(@"\\", StringComparison.Ordinal))
+        if (volumeRoot.StartsWith(@"\\", StringComparison.Ordinal))
         {
             return false;
         }
 
         try
         {
-            var volume = Path.GetPathRoot(rootPath);
-
-            if (string.IsNullOrEmpty(volume))
-            {
-                return false;
-            }
-
-            var drive = new DriveInfo(volume);
+            var drive = new DriveInfo(volumeRoot);
 
             if (drive.DriveType is DriveType.Network or DriveType.NoRootDirectory)
             {
@@ -124,29 +113,24 @@ public sealed class WindowsFileIdentityReader : IFileIdentityReader
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetFileInformationByHandle(
+    private static extern bool GetFileInformationByHandleEx(
         SafeFileHandle fileHandle,
-        out ByHandleFileInformation fileInformation);
+        int fileInformationClass,
+        out FileIdInfo fileInformation,
+        uint bufferSize);
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct ByHandleFileInformation
+    private struct FileIdInfo
     {
-        public uint FileAttributes;
-        public FileTime CreationTime;
-        public FileTime LastAccessTime;
-        public FileTime LastWriteTime;
-        public uint VolumeSerialNumber;
-        public uint FileSizeHigh;
-        public uint FileSizeLow;
-        public uint NumberOfLinks;
-        public uint FileIndexHigh;
-        public uint FileIndexLow;
+        public ulong VolumeSerialNumber;
+        public FileId128 FileId;
     }
 
+    /// <summary>FILE_ID_128: 16 bytes, tratados como dos mitades de 64 bits.</summary>
     [StructLayout(LayoutKind.Sequential)]
-    private struct FileTime
+    private struct FileId128
     {
-        public uint LowDateTime;
-        public uint HighDateTime;
+        public ulong LowPart;
+        public ulong HighPart;
     }
 }

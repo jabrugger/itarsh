@@ -21,29 +21,47 @@ public interface ICatalogStore
 
     Task<IReadOnlyList<ExistingFile>> LoadScanSnapshotAsync(Guid rootId, CancellationToken cancellationToken = default);
 
-    Task ApplyScanAsync(Guid rootId, ScanPlan plan, DateTimeOffset observedUtc, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Aplica un lote de archivos y confirma la transacción. Un escaneo puede
+    /// dejar varios lotes confirmados aunque luego se cancele.
+    /// </summary>
+    Task ApplyScanBatchAsync(
+        Guid rootId,
+        ScanBatch batch,
+        DateTimeOffset observedUtc,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Marca ausencias y actualiza el estado de la raíz al cerrar el escaneo.</summary>
+    Task CompleteScanAsync(
+        Guid rootId,
+        IReadOnlyList<Guid> missingIds,
+        bool complete,
+        DateTimeOffset observedUtc,
+        CancellationToken cancellationToken = default);
 }
 
 public interface IFileEnumerator
 {
-    Task<FileEnumerationResult> EnumerateAsync(
+    /// <summary>
+    /// Recorre la raíz por lotes. El último lote informa si el recorrido fue
+    /// completo. La identidad se captura en la misma pasada, sólo para rutas
+    /// que no tienen una identidad conocida.
+    /// </summary>
+    IAsyncEnumerable<FileEnumerationBatch> EnumerateAsync(
         string rootPath,
         FileEnumerationOptions options,
+        IReadOnlySet<string> pathKeysWithKnownIdentity,
         IProgress<int>? progress = null,
         CancellationToken cancellationToken = default);
 }
 
 /// <summary>
-/// Identidad nativa de archivo y volumen. Se usa sólo para reconocer movimientos
-/// y se consulta para archivos nuevos o sin identidad almacenada. En sistemas de
-/// archivos o ubicaciones donde no es fiable, devuelve un diccionario vacío.
+/// Identidad nativa de archivo y volumen. Devuelve null cuando el sistema de
+/// archivos no la mantiene estable o no se puede leer.
 /// </summary>
 public interface IFileIdentityReader
 {
-    Task<IReadOnlyDictionary<string, string>> ReadIdentitiesAsync(
-        string rootPath,
-        IReadOnlyList<string> relativePaths,
-        CancellationToken cancellationToken = default);
+    string? TryGetIdentity(string fullPath);
 }
 
 public interface ISearchService

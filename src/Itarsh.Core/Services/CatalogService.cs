@@ -15,20 +15,17 @@ public sealed class CatalogService
     private readonly ICatalogStore _store;
     private readonly IFileEnumerator _enumerator;
     private readonly ISearchService _search;
-    private readonly IFileIdentityReader _identityReader;
     private readonly IClock _clock;
 
     public CatalogService(
         ICatalogStore store,
         IFileEnumerator enumerator,
         ISearchService search,
-        IFileIdentityReader identityReader,
         IClock clock)
     {
         _store = store;
         _enumerator = enumerator;
         _search = search;
-        _identityReader = identityReader;
         _clock = clock;
     }
 
@@ -68,94 +65,91 @@ public sealed class CatalogService
         await _store.SetRootAvailabilityAsync(rootId, true, cancellationToken).ConfigureAwait(false);
 
         var snapshot = await _store.LoadScanSnapshotAsync(rootId, cancellationToken).ConfigureAwait(false);
-        var enumeration = await _enumerator
-            .EnumerateAsync(root.Path, FileEnumerationOptions.Default, progress, cancellationToken)
-            .ConfigureAwait(false);
 
-        var files = await CaptureIdentitiesAsync(root.Path, snapshot, enumeration.Files, cancellationToken)
-            .ConfigureAwait(false);
-
-        var plan = ScanPlanner.Plan(snapshot, files, enumeration.Completed);
-        var observedUtc = _clock.UtcNow;
-
-        await _store.ApplyScanAsync(rootId, plan, observedUtc, cancellationToken).ConfigureAwait(false);
-
-        return new ScanReport(
-            rootId,
-            root.Path,
-            plan.Found,
-            plan.Added,
-            plan.Updated,
-            plan.Renamed,
-            plan.Restored,
-            plan.Missing.Count,
-            plan.Unchanged,
-            enumeration.Errors,
-            plan.Complete,
-            started.Elapsed);
+        return await Task.Run(
+            () => ScanCoreAsync(root, snapshot, progress, started, cancellationToken),
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// Lee la identidad nativa sólo de archivos nuevos o de registros que todavía
-    /// no la tienen. No se calcula sobre hashes ni sobre toda la biblioteca en
-    /// cada escaneo.
+    /// Recorre y confirma en lotes para que los archivos ya vistos sean
+    /// buscables y para no perder el trabajo si se cancela. La identidad se
+    /// obtiene durante la misma enumeración.
     /// </summary>
-    private async Task<IReadOnlyList<ScannedFile>> CaptureIdentitiesAsync(
-        string rootPath,
+    private async Task<ScanReport> ScanCoreAsync(
+        CatalogRoot root,
         IReadOnlyList<ExistingFile> snapshot,
-        IReadOnlyList<ScannedFile> files,
+        IProgress<int>? progress,
+        Stopwatch started,
         CancellationToken cancellationToken)
     {
-        var byPath = new Dictionary<string, ExistingFile>(StringComparer.Ordinal);
-        foreach (var entry in snapshot)
-        {
-            byPath.TryAdd(SearchText.PathKey(entry.RelativePath), entry);
-        }
+        var planner = new ScanPlanner(snapshot);
+        var knownIdentities = KnownIdentityPaths(snapshot);
+        var errors = new List<ScanError>();
+        var observedUtc = _clock.UtcNow;
 
-        var pending = new List<string>();
+        var found = 0;
+        var added = 0;
+        var updated = 0;
+        var renamed = 0;
+        var restored = 0;
+        var unchanged = 0;
+        var completed = false;
 
-        foreach (var file in files)
+        await foreach (var batch in _enumerator
+            .EnumerateAsync(root.Path, FileEnumerationOptions.Default, knownIdentities, progress, cancellationToken)
+            .ConfigureAwait(false))
         {
-            if (!byPath.TryGetValue(SearchText.PathKey(file.RelativePath), out var existing)
-                || string.IsNullOrEmpty(existing.Identity)
-                || existing.State == EntryState.Missing)
+            cancellationToken.ThrowIfCancellationRequested();
+
+            found += batch.Files.Count;
+            errors.AddRange(batch.Errors);
+
+            if (batch.Files.Count > 0)
             {
-                pending.Add(file.RelativePath);
+                var planned = planner.PlanBatch(batch.Files);
+
+                await _store
+                    .ApplyScanBatchAsync(root.Id, planned, observedUtc, cancellationToken)
+                    .ConfigureAwait(false);
+
+                added += planned.Added;
+                updated += planned.Updated;
+                renamed += planned.Renamed;
+                restored += planned.Restored;
+                unchanged += planned.Unchanged;
+            }
+
+            if (batch.Completed)
+            {
+                completed = true;
             }
         }
 
-        if (pending.Count == 0)
-        {
-            return files;
-        }
+        var missing = planner.Complete(completed);
 
-        IReadOnlyDictionary<string, string> identities;
+        await _store
+            .CompleteScanAsync(root.Id, missing, completed, observedUtc, cancellationToken)
+            .ConfigureAwait(false);
 
-        try
-        {
-            identities = await _identityReader
-                .ReadIdentitiesAsync(rootPath, pending, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception)
-        {
-            // La identidad es una ayuda opcional: sin ella el escaneo sigue.
-            return files;
-        }
-
-        if (identities.Count == 0)
-        {
-            return files;
-        }
-
-        return files
-            .Select(file => identities.TryGetValue(file.RelativePath, out var identity)
-                ? file with { Identity = identity }
-                : file)
-            .ToArray();
+        return new ScanReport(
+            root.Id,
+            root.Path,
+            found,
+            added,
+            updated,
+            renamed,
+            restored,
+            missing.Count,
+            unchanged,
+            errors,
+            completed,
+            started.Elapsed);
     }
+
+    private static HashSet<string> KnownIdentityPaths(IReadOnlyList<ExistingFile> snapshot) =>
+        snapshot
+            .Where(entry => entry.State == EntryState.Present && !string.IsNullOrEmpty(entry.Identity))
+            .Select(entry => SearchText.PathKey(entry.RelativePath))
+            .ToHashSet(StringComparer.Ordinal);
 }

@@ -10,6 +10,8 @@ TeleVault descarga. NomiFix organiza. Itarsh encuentra.
 
 Primera versión con correcciones de identidad y uso: el catálogo distingue archivos iguales salvo acentos, recupera archivos que reaparecen, no inventa renombrados por tamaño y fecha, permite recorrer todos los resultados y busca en todas las carpetas por defecto.
 
+Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. La suite tiene 68 pruebas.
+
 La propuesta técnica completa está en `Documentos/Itarsh_arquitectura_basica_propuesta.docx` y la presentación en `Documentos/Itarsh_presentacion.docx`.
 
 ## Requisitos
@@ -49,7 +51,9 @@ dotnet run --project src/Itarsh.Desktop
 
 - Agrega una o varias carpetas como raíces del catálogo, sin mover ni copiar archivos.
 - Escanea en segundo plano y guarda nombre, ruta relativa, extensión, tamaño y fechas.
+- Confirma el catálogo por lotes de 500 archivos: lo ya confirmado se puede buscar mientras el escaneo continúa y una cancelación no descarta los lotes anteriores.
 - Reescanea de forma incremental: sólo escribe archivos nuevos, modificados o con la ruta corregida.
+- Cataloga los archivos de OneDrive a petición: sólo se omiten enlaces simbólicos, uniones y puntos de montaje, no cualquier punto de reanálisis.
 - Confirma ausencias únicamente cuando el recorrido terminó completo y sin errores de acceso.
 - Restaura el registro cuando un archivo ausente reaparece en la misma ruta, aunque el tamaño y la fecha coincidan: conserva el ID, vuelve a estado presente sin incrementar `content_version`.
 - Corrige la ruta guardada cuando el nombre real del disco cambia sólo de mayúsculas o de acentos.
@@ -79,23 +83,25 @@ No se infiere un renombrado a partir de tamaño y fecha: esa combinación no dem
 
 Un archivo que cambia de ubicación conserva su ID sólo si la identidad nativa de archivo y volumen lo confirma y esa identidad corresponde a un único registro candidato. Si hay ambigüedad o no hay evidencia, se registra un archivo nuevo y se confirma la ausencia anterior sólo cuando el recorrido fue completo.
 
-La identidad se captura con `GetFileInformationByHandle` para archivos nuevos o que todavía no la tienen:
+La identidad se captura con `GetFileInformationByHandleEx(FileIdInfo)` (128 bits) durante la misma pasada de enumeración, sólo para archivos nuevos, ausentes que reaparecen o registros sin identidad:
 
-- Sólo se usa en volúmenes locales NTFS o ReFS, donde el identificador se mantiene entre renombrados.
+- Se usa en volúmenes locales NTFS o ReFS. En ReFS el identificador de 64 bits de la API anterior no era confiable; `FILE_ID_INFO` devuelve 128 bits y se conserva entre renombrados.
 - Se omite en unidades de red, FAT/exFAT y carpetas UNC. En esos casos un movimiento se trata como baja más alta, sin fusionar registros.
-- Requiere abrir un identificador por archivo la primera vez que se cataloga o cuando falta la identidad. No se recalculan hashes ni se recorre toda la biblioteca en cada escaneo.
+- Abre un identificador por archivo la primera vez que se cataloga o cuando falta la identidad; no vuelve a abrirlos en escaneos posteriores. No se recalculan hashes ni se recorre toda la biblioteca para identificarla.
 - Los enlaces duros comparten identidad; si hay más de un registro candidato, no se fusiona ninguno.
-- Windows puede reutilizar un identificador después de eliminar un archivo. Es un límite conocido de la identidad nativa.
+- El identificador de 128 bits reduce el riesgo de reutilización frente al valor de 64 bits de la API anterior, aunque no es una garantía absoluta.
 
 ### Búsqueda e índice
 
-SQLite usa FTS5 con tokenizador `trigram` (`Migrations/002_search_fts.sql`). Si el SQLite en uso no incluye ese módulo, la migración se omite y la búsqueda cae a `LIKE` sobre las columnas plegadas; el catálogo sigue funcionando. Los términos de menos de tres caracteres también usan `LIKE`, porque el índice trigram no puede resolverlos.
+SQLite usa FTS5 con tokenizador `trigram` (`Migrations/002_search_fts.sql`). Si el SQLite en uso no incluye ese módulo, la migración se omite y la búsqueda cae a `LIKE` sobre las columnas plegadas; el catálogo sigue funcionando.
 
-La primera página no calcula totales: pide 201 filas, muestra 200 y usa la fila extra sólo para saber si hay más. El orden es determinista por nombre plegado e ID.
+Los términos de tres letras o más se resuelven con FTS. Los de una o dos letras no pueden resolverse con trigram y se aplican como `LIKE` **sobre las filas que ya filtró FTS** cuando la consulta combina términos largos y cortos. Una consulta compuesta únicamente por términos de una o dos letras todavía recorre la tabla; es el único caso que queda fuera del índice y está pendiente de medir.
+
+La primera página no calcula totales: pide 201 filas, muestra 200 y usa la fila extra sólo para saber si hay más. La continuación usa un cursor (coincidencia de nombre, nombre plegado e ID), no `OFFSET`: si se agregan archivos mientras se pagina, no se repiten ni se saltean los resultados ya vistos. El orden es determinista por coincidencia de nombre, nombre plegado e ID.
 
 ### Escritura y recuperación
 
-Las escrituras pasan por un único coordinador y transacciones cortas; las lecturas usan conexiones separadas. Antes de aplicar migraciones pendientes se crea una copia coherente con la API de backup de SQLite.
+Cada lote de 500 archivos se confirma en su propia transacción; el cierre del escaneo marca ausencias y actualiza la raíz en otra transacción. Las lecturas usan conexiones separadas y WAL, así que ven los lotes ya confirmados. Si se cancela o falla un lote, lo anterior queda catalogado y el próximo escaneo reconcilia. Antes de aplicar migraciones pendientes se crea una copia coherente con la API de backup de SQLite.
 
 ## Limitaciones conocidas
 
@@ -106,16 +112,18 @@ Las escrituras pasan por un único coordinador y transacciones cortas; las lectu
 - No hay forma de quitar una raíz desde la interfaz ni exclusiones configurables por raíz.
 - En volúmenes sin identidad nativa fiable, mover o renombrar un archivo lo trata como baja más alta.
 - Los cambios de contenido se detectan por tamaño y fecha; no se calculan hashes de la colección.
+- Una búsqueda compuesta sólo por términos de una o dos letras todavía recorre la tabla.
+- No hay un botón para cancelar un escaneo desde la interfaz; al cerrar la aplicación se conservan los lotes ya confirmados.
 - No hay mediciones de rendimiento ni comparación con Firebird.
 
 ## Próximos pasos
 
-1. Extracción de PDF y EPUB en `Itarsh.Worker`, con cola persistente, límites y verificación de versión.
-2. FTS5 sobre el texto extraído y estado de indexación visible en los resultados.
-3. Vista previa bajo demanda con WebView2.
-4. Reconciliación al iniciar, `FileSystemWatcher` agrupado y raíces de red.
-5. Contratos versionados con NomiFix y observación de salidas de TeleVault.
-6. Banco de pruebas con 100 000 archivos para validar los objetivos de la propuesta.
+1. Banco de pruebas con 100 000 archivos: tamaño del índice trigram, consultas con y sin términos cortos, primer escaneo y memoria.
+2. Extracción de PDF y EPUB en `Itarsh.Worker`, con cola persistente, límites y verificación de versión.
+3. FTS5 sobre el texto extraído y estado de indexación visible en los resultados.
+4. Vista previa bajo demanda con WebView2.
+5. Reconciliación al iniciar, `FileSystemWatcher` agrupado y raíces de red.
+6. Contratos versionados con NomiFix y observación de salidas de TeleVault.
 
 ## El nombre
 

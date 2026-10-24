@@ -142,9 +142,8 @@ public sealed class MainViewModelTests
         var viewModel = new MainViewModel(
             new CatalogService(
                 catalog.Store,
-                new FileSystemEnumerator(),
+                new FileSystemEnumerator(new WindowsFileIdentityReader()),
                 delayingSearch,
-                new WindowsFileIdentityReader(),
                 SystemClock.Instance),
             new NullFolderPicker());
 
@@ -198,9 +197,8 @@ public sealed class MainViewModelTests
     private static MainViewModel CreateViewModel(TempCatalog catalog) => new(
         new CatalogService(
             catalog.Store,
-            new FileSystemEnumerator(),
+            new FileSystemEnumerator(new WindowsFileIdentityReader()),
             catalog.Search,
-            new WindowsFileIdentityReader(),
             SystemClock.Instance),
         new NullFolderPicker());
 
@@ -218,9 +216,8 @@ public sealed class MainViewModelTests
 
         var service = new CatalogService(
             catalog.Store,
-            new FileSystemEnumerator(),
+            new FileSystemEnumerator(new WindowsFileIdentityReader()),
             catalog.Search,
-            new WindowsFileIdentityReader(),
             SystemClock.Instance);
 
         var root = await service.AddRootAsync(path);
@@ -252,7 +249,7 @@ public sealed class MainViewModelTests
 
         public async Task<SearchPage> SearchAsync(SearchQuery query, CancellationToken cancellationToken = default)
         {
-            if (query.Offset > 0)
+            if (query.Cursor is not null)
             {
                 await _gate.Task.WaitAsync(cancellationToken);
             }

@@ -113,7 +113,7 @@ public sealed class SqliteCatalogTests
         Assert.Equal(2, page.Hits.Count);
         Assert.True(page.HasMore);
 
-        var next = await catalog.Search.SearchAsync(new SearchQuery { Limit = 2, Offset = 2 });
+        var next = await catalog.Search.SearchAsync(new SearchQuery { Limit = 2, Cursor = page.NextCursor });
         Assert.Single(next.Hits);
         Assert.False(next.HasMore);
     }
@@ -168,10 +168,69 @@ public sealed class SqliteCatalogTests
         Assert.Empty((await catalog.Search.SearchAsync(new SearchQuery { Text = "informe" })).Hits);
     }
 
+    [Fact]
+    public async Task Search_CombinesFtsTermsWithShortLikeTerms()
+    {
+        using var catalog = new TempCatalog();
+        var root = await catalog.Store.AddRootAsync(catalog.CreateFolder("biblioteca"));
+
+        await ApplyAsync(catalog, root.Id,
+            TestFiles.File("informe anual.pdf"),
+            TestFiles.File("informe mensual.pdf"),
+            TestFiles.File("otro documento.pdf"));
+
+        var withShort = await catalog.Search.SearchAsync(new SearchQuery { Text = "informe a" });
+        Assert.Equal(2, withShort.Hits.Count);
+
+        var withoutResults = await catalog.Search.SearchAsync(new SearchQuery { Text = "informe z" });
+        Assert.Empty(withoutResults.Hits);
+
+        var shortOnly = await catalog.Search.SearchAsync(new SearchQuery { Text = "ua" });
+        Assert.Equal(2, shortOnly.Hits.Count);
+    }
+
+    [Fact]
+    public async Task Search_NextCursorDoesNotRepeatOrSkipWhenCatalogChanges()
+    {
+        using var catalog = new TempCatalog();
+        var root = await catalog.Store.AddRootAsync(catalog.CreateFolder("biblioteca"));
+
+        await ApplyAsync(catalog, root.Id,
+            TestFiles.File("b.pdf"),
+            TestFiles.File("d.pdf"));
+
+        var first = await catalog.Search.SearchAsync(new SearchQuery { Limit = 1 });
+        Assert.Equal("b.pdf", Assert.Single(first.Hits).Entry.Name);
+        Assert.True(first.HasMore);
+        Assert.NotNull(first.NextCursor);
+
+        // Se agregan archivos antes y después del cursor mientras se pagina.
+        await ApplyAsync(catalog, root.Id,
+            TestFiles.File("b.pdf"),
+            TestFiles.File("d.pdf"),
+            TestFiles.File("a.pdf"),
+            TestFiles.File("c.pdf"));
+
+        var second = await catalog.Search.SearchAsync(new SearchQuery
+        {
+            Limit = 10,
+            Cursor = first.NextCursor
+        });
+
+        Assert.Equal(
+            new[] { "c.pdf", "d.pdf" },
+            second.Hits.Select(hit => hit.Entry.Name));
+        Assert.DoesNotContain(second.Hits, hit => hit.Entry.Name == "b.pdf");
+    }
+
     private static async Task ApplyAsync(TempCatalog catalog, Guid rootId, params ScannedFile[] files)
     {
         var snapshot = await catalog.Store.LoadScanSnapshotAsync(rootId);
-        var plan = ScanPlanner.Plan(snapshot, files, complete: true);
-        await catalog.Store.ApplyScanAsync(rootId, plan, DateTimeOffset.UtcNow);
+        var planner = new ScanPlanner(snapshot);
+        var batch = planner.PlanBatch(files);
+        var observed = DateTimeOffset.UtcNow;
+
+        await catalog.Store.ApplyScanBatchAsync(rootId, batch, observed);
+        await catalog.Store.CompleteScanAsync(rootId, planner.Complete(complete: true), complete: true, observed);
     }
 }

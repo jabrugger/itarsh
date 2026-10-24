@@ -47,7 +47,63 @@ public sealed class CatalogServiceTests
 
         var snapshot = await catalog.Store.LoadScanSnapshotAsync(root.Id);
 
-        Assert.All(snapshot, entry => Assert.False(string.IsNullOrEmpty(entry.Identity)));
+        var entry = Assert.Single(snapshot);
+        Assert.NotNull(entry.Identity);
+        Assert.Matches("^[0-9a-f]{16}:[0-9a-f]{32}$", entry.Identity);
+    }
+
+    [Fact]
+    public async Task Scan_ReadsIdentityOnlyForNewOrUnknownPaths()
+    {
+        using var catalog = new TempCatalog();
+        var folder = catalog.CreateFolder("biblioteca");
+        var original = catalog.WriteFile("biblioteca/libro.pdf");
+
+        var reader = new CountingIdentityReader(new WindowsFileIdentityReader());
+        var service = CreateService(catalog, reader);
+        var root = await service.AddRootAsync(folder);
+
+        await service.ScanAsync(root.Id);
+        Assert.Equal(1, reader.Calls);
+
+        reader.Reset();
+        await service.ScanAsync(root.Id);
+        Assert.Equal(0, reader.Calls);
+
+        File.Move(original, Path.Combine(folder, "libro-renombrado.pdf"));
+
+        reader.Reset();
+        await service.ScanAsync(root.Id);
+        Assert.Equal(1, reader.Calls);
+    }
+
+    [Fact]
+    public async Task Scan_CanceledAfterFirstBatch_KeepsCommittedFiles()
+    {
+        using var catalog = new TempCatalog();
+        var folder = catalog.CreateFolder("biblioteca");
+
+        for (var index = 0; index < 1200; index++)
+        {
+            catalog.WriteFile(Path.Combine("biblioteca", $"archivo-{index:0000}.txt"));
+        }
+
+        var service = CreateService(catalog);
+        var root = await service.AddRootAsync(folder);
+
+        using var cancellation = new CancellationTokenSource();
+        var progress = new CancelAtProgress(cancellation, threshold: 750);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => service.ScanAsync(root.Id, progress, cancellation.Token));
+
+        var committed = await catalog.Store.LoadScanSnapshotAsync(root.Id);
+        Assert.Equal(500, committed.Count);
+
+        var report = await service.ScanAsync(root.Id);
+        Assert.Equal(1200, report.Found);
+        Assert.Equal(700, report.Added);
+        Assert.Equal(0, report.Missing);
     }
 
     [Fact]
@@ -333,17 +389,53 @@ public sealed class CatalogServiceTests
         TempCatalog catalog,
         IFileIdentityReader? identityReader = null) => new(
         catalog.Store,
-        new FileSystemEnumerator(),
+        new FileSystemEnumerator(identityReader ?? new WindowsFileIdentityReader()),
         catalog.Search,
-        identityReader ?? new WindowsFileIdentityReader(),
         SystemClock.Instance);
 
     private sealed class NoIdentityReader : IFileIdentityReader
     {
-        public Task<IReadOnlyDictionary<string, string>> ReadIdentitiesAsync(
-            string rootPath,
-            IReadOnlyList<string> relativePaths,
-            CancellationToken cancellationToken = default) =>
-            Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>());
+        public string? TryGetIdentity(string fullPath) => null;
+    }
+
+    private sealed class CountingIdentityReader : IFileIdentityReader
+    {
+        private readonly IFileIdentityReader _inner;
+
+        public CountingIdentityReader(IFileIdentityReader inner)
+        {
+            _inner = inner;
+        }
+
+        public int Calls { get; private set; }
+
+        public string? TryGetIdentity(string fullPath)
+        {
+            Calls++;
+            return _inner.TryGetIdentity(fullPath);
+        }
+
+        public void Reset() => Calls = 0;
+    }
+
+    /// <summary>Cancela desde el hilo del enumerador al alcanzar un umbral.</summary>
+    private sealed class CancelAtProgress : IProgress<int>
+    {
+        private readonly CancellationTokenSource _cancellation;
+        private readonly int _threshold;
+
+        public CancelAtProgress(CancellationTokenSource cancellation, int threshold)
+        {
+            _cancellation = cancellation;
+            _threshold = threshold;
+        }
+
+        public void Report(int value)
+        {
+            if (value >= _threshold)
+            {
+                _cancellation.Cancel();
+            }
+        }
     }
 }

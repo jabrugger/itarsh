@@ -23,7 +23,8 @@ public sealed record SearchQuery
 
     public int Limit { get; init; } = DefaultLimit;
 
-    public int Offset { get; init; }
+    /// <summary>Continuación de una página anterior; null para la primera.</summary>
+    public SearchCursor? Cursor { get; init; }
 
     public SearchSort Sort { get; init; } = SearchSort.Name;
 
@@ -39,10 +40,9 @@ public sealed record SearchQuery
     public SearchQuery Clamp()
     {
         var limit = Math.Clamp(Limit, 1, MaxLimit);
-        var offset = Math.Max(0, Offset);
 
-        return limit == Limit && offset == Offset
+        return limit == Limit
             ? this
-            : this with { Limit = limit, Offset = offset };
+            : this with { Limit = limit };
     }
 }

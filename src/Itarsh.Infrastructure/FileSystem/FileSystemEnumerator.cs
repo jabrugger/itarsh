@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Itarsh.Core.Abstractions;
 using Itarsh.Core.Model;
 using Itarsh.Core.Scanning;
@@ -6,32 +7,42 @@ using Itarsh.Core.Text;
 namespace Itarsh.Infrastructure.FileSystem;
 
 /// <summary>
-/// Recorrido del sistema de archivos por lotes, sin seguir enlaces ni puntos de
-/// reanálisis por defecto. Los errores parciales impiden confirmar ausencias.
+/// Recorrido del sistema de archivos por lotes. Se omiten enlaces simbólicos,
+/// uniones y puntos de montaje, pero se catalogan los puntos de reanálisis que
+/// no son enlaces (por ejemplo, archivos de OneDrive a petición). La identidad
+/// se captura en la misma pasada y sólo para rutas sin identidad conocida.
 /// </summary>
 public sealed class FileSystemEnumerator : IFileEnumerator
 {
+    private const int BatchSize = 500;
     private const int ProgressInterval = 250;
 
-    public Task<FileEnumerationResult> EnumerateAsync(
-        string rootPath,
-        FileEnumerationOptions options,
-        IProgress<int>? progress = null,
-        CancellationToken cancellationToken = default) =>
-        Task.Run(() => Enumerate(rootPath, options, progress, cancellationToken), cancellationToken);
+    private readonly IFileIdentityReader _identityReader;
 
-    private static FileEnumerationResult Enumerate(
+    public FileSystemEnumerator(IFileIdentityReader identityReader)
+    {
+        _identityReader = identityReader;
+    }
+
+    public async IAsyncEnumerable<FileEnumerationBatch> EnumerateAsync(
         string rootPath,
         FileEnumerationOptions options,
-        IProgress<int>? progress,
-        CancellationToken cancellationToken)
+        IReadOnlySet<string> pathKeysWithKnownIdentity,
+        IProgress<int>? progress = null,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        // El recorrido es sincrónico: el consumidor lo ejecuta fuera del hilo de
+        // interfaz y aquí se cede para no arrancar en el contexto del llamador.
+        await Task.Yield();
+
         var root = RootPath.Normalize(rootPath);
-        var files = new List<ScannedFile>();
-        var errors = new List<ScanError>();
-        var completed = true;
         var pending = new Stack<string>();
         pending.Push(root);
+
+        var files = new List<ScannedFile>(BatchSize);
+        var errors = new List<ScanError>();
+        var completed = true;
+        var inspected = 0;
 
         var enumerationOptions = new EnumerationOptions
         {
@@ -40,8 +51,6 @@ public sealed class FileSystemEnumerator : IFileEnumerator
             AttributesToSkip = 0,
             ReturnSpecialDirectories = false
         };
-
-        var inspected = 0;
 
         while (pending.Count > 0)
         {
@@ -68,21 +77,18 @@ public sealed class FileSystemEnumerator : IFileEnumerator
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                var isReparsePoint = (entry.Attributes & FileAttributes.ReparsePoint) != 0;
+                if (!options.FollowReparsePoints && IsLink(entry))
+                {
+                    continue;
+                }
 
                 if (entry is DirectoryInfo directory)
                 {
-                    if (isReparsePoint && !options.FollowReparsePoints)
+                    if (!options.IsExcludedDirectory(directory.Name))
                     {
-                        continue;
+                        pending.Push(directory.FullName);
                     }
 
-                    if (options.IsExcludedDirectory(directory.Name))
-                    {
-                        continue;
-                    }
-
-                    pending.Push(directory.FullName);
                     continue;
                 }
 
@@ -91,13 +97,8 @@ public sealed class FileSystemEnumerator : IFileEnumerator
                     continue;
                 }
 
-                if (!isReparsePoint && !options.IncludeHidden
+                if (!options.IncludeHidden
                     && (file.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0)
-                {
-                    continue;
-                }
-
-                if (isReparsePoint && !options.FollowReparsePoints)
                 {
                     continue;
                 }
@@ -113,7 +114,10 @@ public sealed class FileSystemEnumerator : IFileEnumerator
                         Extension = SearchText.Extension(file.Name),
                         SizeBytes = file.Length,
                         CreatedUtc = file.CreationTimeUtc,
-                        ModifiedUtc = file.LastWriteTimeUtc
+                        ModifiedUtc = file.LastWriteTimeUtc,
+                        Identity = pathKeysWithKnownIdentity.Contains(SearchText.PathKey(relativePath))
+                            ? null
+                            : ReadIdentity(file.FullName)
                     });
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -128,11 +132,54 @@ public sealed class FileSystemEnumerator : IFileEnumerator
                 {
                     progress?.Report(inspected);
                 }
+
+                if (files.Count >= BatchSize)
+                {
+                    yield return new FileEnumerationBatch(files.ToArray(), errors.ToArray(), Completed: false);
+                    files.Clear();
+                    errors.Clear();
+                }
             }
         }
 
         progress?.Report(inspected);
+        yield return new FileEnumerationBatch(files.ToArray(), errors.ToArray(), completed);
+    }
 
-        return new FileEnumerationResult(files, errors, completed);
+    /// <summary>
+    /// Un punto de reanálisis es un enlace si expone un destino. Los marcadores
+    /// de OneDrive y otros filtros del sistema no tienen destino y se catalogan.
+    /// </summary>
+    private static bool IsLink(FileSystemInfo entry)
+    {
+        if ((entry.Attributes & FileAttributes.ReparsePoint) == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            return entry.LinkTarget is not null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // Ante la duda se omite para no recorrer un ciclo.
+            return true;
+        }
+    }
+
+    private string? ReadIdentity(string fullPath)
+    {
+        try
+        {
+            return _identityReader.TryGetIdentity(fullPath);
+        }
+        catch (Exception exception) when (exception is IOException
+            or UnauthorizedAccessException
+            or NotSupportedException
+            or ArgumentException)
+        {
+            return null;
+        }
     }
 }

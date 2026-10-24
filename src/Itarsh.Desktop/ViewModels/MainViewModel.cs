@@ -18,6 +18,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private readonly CancellationTokenSource _lifetime = new();
 
     private CancellationTokenSource? _searchCts;
+    private SearchCursor? _nextCursor;
     private string _searchText = string.Empty;
     private RootFilterOption _selectedRootFilter = RootFilterOption.All;
     private CatalogRoot? _selectedScanRoot;
@@ -226,20 +227,25 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
 
         var version = _queryVersion;
-        var offset = Results.Count;
         IsLoadingMore = true;
 
         try
         {
-            var page = await _catalog.SearchAsync(BuildQuery(offset), _lifetime.Token);
+            if (_nextCursor is not { } cursor)
+            {
+                return;
+            }
+
+            var page = await _catalog.SearchAsync(BuildQuery(cursor), _lifetime.Token);
 
             // Si cambió la consulta mientras se cargaba la página, se descarta.
-            if (version != _queryVersion || offset != Results.Count)
+            if (version != _queryVersion)
             {
                 return;
             }
 
             Append(page.Hits);
+            _nextCursor = page.NextCursor;
             HasMore = page.HasMore;
             UpdateSummary(page.Elapsed);
         }
@@ -397,12 +403,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private SearchQuery BuildQuery(int offset) => new()
+    private SearchQuery BuildQuery(SearchCursor? cursor) => new()
     {
         Text = SearchText,
         RootId = SelectedRootFilter.RootId,
         Extensions = SelectedTypeFilter.Extensions,
-        Offset = offset
+        Cursor = cursor
     };
 
     private void StartSearch(bool debounce) => _ = StartSearchAsync(debounce);
@@ -439,9 +445,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
             IsSearching = true;
             HasMore = false;
+            _nextCursor = null;
             Results.Clear();
 
-            var page = await _catalog.SearchAsync(BuildQuery(offset: 0), cancellationToken);
+            var page = await _catalog.SearchAsync(BuildQuery(cursor: null), cancellationToken);
 
             if (version != _queryVersion || cancellationToken.IsCancellationRequested)
             {
@@ -449,6 +456,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             }
 
             Append(page.Hits);
+            _nextCursor = page.NextCursor;
             HasMore = page.HasMore;
             UpdateSummary(page.Elapsed);
 

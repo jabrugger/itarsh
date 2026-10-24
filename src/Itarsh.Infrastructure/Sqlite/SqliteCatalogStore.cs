@@ -209,9 +209,9 @@ public sealed class SqliteCatalogStore : ICatalogStore
         return entries;
     }
 
-    public async Task ApplyScanAsync(
+    public async Task ApplyScanBatchAsync(
         Guid rootId,
-        ScanPlan plan,
+        ScanBatch batch,
         DateTimeOffset observedUtc,
         CancellationToken cancellationToken = default)
     {
@@ -227,7 +227,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
             using (var insert = CreateInsertCommand(connection, transaction))
             using (var update = CreateUpdateCommand(connection, transaction))
             {
-                foreach (var change in plan.Changes)
+                foreach (var change in batch.Changes)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
 
@@ -280,13 +280,37 @@ public sealed class SqliteCatalogStore : ICatalogStore
                 var value = identity.Add("$identity", null);
                 var id = identity.Add("$id", null);
 
-                foreach (var update in plan.IdentityUpdates)
+                foreach (var update in batch.IdentityUpdates)
                 {
                     value.Value = update.Identity;
                     id.Value = SqliteValues.Text(update.Id);
                     await identity.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 }
             }
+
+            transaction.Commit();
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task CompleteScanAsync(
+        Guid rootId,
+        IReadOnlyList<Guid> missingIds,
+        bool complete,
+        DateTimeOffset observedUtc,
+        CancellationToken cancellationToken = default)
+    {
+        var observed = SqliteValues.Text(observedUtc);
+
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            using var connection = _factory.Open();
+            using var transaction = connection.BeginTransaction();
 
             using (var missing = connection.CreateCommand())
             {
@@ -296,7 +320,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
                 missing.Add("$observed", observed);
                 var id = missing.Add("$id", null);
 
-                foreach (var missingId in plan.Missing)
+                foreach (var missingId in missingIds)
                 {
                     id.Value = SqliteValues.Text(missingId);
                     await missing.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -314,7 +338,7 @@ public sealed class SqliteCatalogStore : ICatalogStore
                      WHERE id = $id;
                     """;
                 root.Add("$observed", observed);
-                root.Add("$complete", plan.Complete ? 1 : 0);
+                root.Add("$complete", complete ? 1 : 0);
                 root.Add("$id", SqliteValues.Text(rootId));
                 await root.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
