@@ -260,6 +260,26 @@ public sealed class MainViewModelTests
     }
 
     [Fact]
+    public async Task Search_HighlightsNameFragmentsIgnoringAccents()
+    {
+        using var catalog = new TempCatalog();
+        await AddScannedRootAsync(catalog, "biblioteca", "Añoranzas del Sur.pdf");
+
+        var viewModel = CreateViewModel(catalog);
+        await viewModel.InitializeAsync();
+
+        viewModel.SearchText = "anor";
+        await viewModel.RefreshAsync();
+
+        var item = Assert.Single(viewModel.Results);
+        var match = Assert.Single(item.NameHighlights);
+        Assert.Equal(0, match.Start);
+        Assert.Equal(4, match.Length);
+
+        viewModel.Dispose();
+    }
+
+    [Fact]
     public async Task ScanTarget_IsIndependentFromResultFilter()
     {
         using var catalog = new TempCatalog();

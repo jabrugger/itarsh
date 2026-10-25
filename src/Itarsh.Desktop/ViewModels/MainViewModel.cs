@@ -567,9 +567,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private void Append(IReadOnlyList<SearchHit> hits)
     {
+        var tokens = Itarsh.Core.Text.SearchText.Tokenize(SearchText);
+
         foreach (var hit in hits)
         {
-            Results.Add(new SearchResultItem(hit));
+            Results.Add(new SearchResultItem(hit, tokens));
         }
     }
 

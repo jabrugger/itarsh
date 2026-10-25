@@ -2,20 +2,24 @@ using System.Globalization;
 using System.IO;
 using Itarsh.Core.Model;
 using Itarsh.Core.Search;
+using Itarsh.Core.Text;
 
 namespace Itarsh.Desktop.ViewModels;
 
 public sealed class SearchResultItem
 {
-    public SearchResultItem(SearchHit hit)
+    public SearchResultItem(SearchHit hit, IReadOnlyList<string> highlightTokens)
     {
         Entry = hit.Entry;
         MatchField = hit.MatchField;
+        NameHighlights = SearchText.FindMatches(hit.Entry.Name, highlightTokens);
     }
 
     public CatalogEntry Entry { get; }
 
     public MatchField MatchField { get; }
+
+    public IReadOnlyList<TextMatch> NameHighlights { get; }
 
     public string Name => Entry.Name;
 

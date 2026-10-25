@@ -1,6 +1,7 @@
 <Window x:Class="Itarsh.Desktop.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:Itarsh.Desktop.Controls"
         Title="Itarsh"
         Icon="pack://application:,,,/Assets/itarsh.ico"
         Width="1180"
@@ -241,10 +242,12 @@
                         <DataGridTemplateColumn Header="Nombre" Width="*" MinWidth="220">
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
-                                    <TextBlock Text="{Binding Name}"
-                                               FontWeight="SemiBold"
-                                               TextTrimming="CharacterEllipsis"
-                                               ToolTip="{Binding FullPath}" />
+                                    <controls:HighlightTextBlock SourceText="{Binding Name}"
+                                                                 Spans="{Binding NameHighlights}"
+                                                                 FontWeight="SemiBold"
+                                                                 TextTrimming="CharacterEllipsis"
+                                                                 VerticalAlignment="Center"
+                                                                 ToolTip="{Binding FullPath}" />
                                 </DataTemplate>
                             </DataGridTemplateColumn.CellTemplate>
                         </DataGridTemplateColumn>

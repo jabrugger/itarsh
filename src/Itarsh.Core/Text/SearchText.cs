@@ -91,4 +91,108 @@ public static class SearchText
         value.Replace("\\", "\\\\", StringComparison.Ordinal)
              .Replace("%", "\\%", StringComparison.Ordinal)
              .Replace("_", "\\_", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Busca los términos plegados dentro del texto y devuelve rangos en las
+    /// coordenadas del texto original, listos para resaltar en la interfaz.
+    /// </summary>
+    public static IReadOnlyList<TextMatch> FindMatches(string? text, IReadOnlyList<string> tokens)
+    {
+        if (string.IsNullOrEmpty(text) || tokens.Count == 0)
+        {
+            return Array.Empty<TextMatch>();
+        }
+
+        var (folded, map) = FoldWithMap(text);
+        var ranges = new List<TextMatch>();
+
+        foreach (var token in tokens)
+        {
+            if (token.Length == 0)
+            {
+                continue;
+            }
+
+            var searchFrom = 0;
+
+            while (searchFrom < folded.Length)
+            {
+                var index = folded.IndexOf(token, searchFrom, StringComparison.Ordinal);
+
+                if (index < 0)
+                {
+                    break;
+                }
+
+                var lastFolded = index + token.Length - 1;
+
+                if (lastFolded < map.Count)
+                {
+                    var start = map[index];
+                    var end = map[lastFolded] + 1;
+
+                    if (end > start)
+                    {
+                        ranges.Add(new TextMatch(start, end - start));
+                    }
+                }
+
+                searchFrom = index + 1;
+            }
+        }
+
+        if (ranges.Count == 0)
+        {
+            return Array.Empty<TextMatch>();
+        }
+
+        ranges.Sort((left, right) => left.Start.CompareTo(right.Start));
+        var merged = new List<TextMatch> { ranges[0] };
+
+        for (var index = 1; index < ranges.Count; index++)
+        {
+            var current = ranges[index];
+            var last = merged[^1];
+
+            if (current.Start <= last.Start + last.Length)
+            {
+                var end = Math.Max(last.Start + last.Length, current.Start + current.Length);
+                merged[^1] = new TextMatch(last.Start, end - last.Start);
+            }
+            else
+            {
+                merged.Add(current);
+            }
+        }
+
+        return merged;
+    }
+
+    /// <summary>
+    /// Plegado con un mapa de cada carácter plegado a su índice en el texto
+    /// original. Se usa para resaltar sin perder la posición real.
+    /// </summary>
+    private static (string Folded, IReadOnlyList<int> Map) FoldWithMap(string text)
+    {
+        var builder = new StringBuilder(text.Length);
+        var map = new List<int>(text.Length);
+
+        for (var index = 0; index < text.Length; index++)
+        {
+            var decomposed = text[index].ToString().Normalize(NormalizationForm.FormD);
+
+            foreach (var character in decomposed)
+            {
+                if (CharUnicodeInfo.GetUnicodeCategory(character) == UnicodeCategory.NonSpacingMark)
+                {
+                    continue;
+                }
+
+                builder.Append(char.ToLowerInvariant(character));
+                map.Add(index);
+            }
+        }
+
+        return (builder.ToString(), map);
+    }
 }
