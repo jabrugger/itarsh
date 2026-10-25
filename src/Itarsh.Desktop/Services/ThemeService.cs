@@ -41,6 +41,12 @@ public sealed class ThemeService : IDisposable
 
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
         SystemParameters.StaticPropertyChanged += OnSystemParameterChanged;
+
+        // Toda ventana nueva (diálogos incluidos) toma la barra de título del tema.
+        EventManager.RegisterClassHandler(
+            typeof(Window),
+            FrameworkElement.LoadedEvent,
+            new RoutedEventHandler((sender, _) => ApplyTitleBar((Window)sender)));
     }
 
     public ThemePreference Preference { get; private set; }

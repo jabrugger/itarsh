@@ -27,6 +27,7 @@
     <SolidColorBrush x:Key="OnAccentBrush" Color="#FFFFFF" />
     <SolidColorBrush x:Key="HighlightBrush" Color="#D99A2B" />
     <SolidColorBrush x:Key="HighlightSoftBrush" Color="#F8EBD3" />
+    <SolidColorBrush x:Key="OnHighlightBrush" Color="#3B2A20" />
     <SolidColorBrush x:Key="HoverBrush" Color="#F3EADF" />
     <SolidColorBrush x:Key="PressedBrush" Color="#E9DDCB" />
     <SolidColorBrush x:Key="DangerBrush" Color="#A8321E" />

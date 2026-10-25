@@ -18,6 +18,7 @@
     <SolidColorBrush x:Key="OnAccentBrush" Color="{x:Static SystemColors.HighlightTextColor}" />
     <SolidColorBrush x:Key="HighlightBrush" Color="{x:Static SystemColors.HighlightColor}" />
     <SolidColorBrush x:Key="HighlightSoftBrush" Color="{x:Static SystemColors.HighlightColor}" />
+    <SolidColorBrush x:Key="OnHighlightBrush" Color="{x:Static SystemColors.HighlightTextColor}" />
     <SolidColorBrush x:Key="HoverBrush" Color="{x:Static SystemColors.WindowColor}" />
     <SolidColorBrush x:Key="PressedBrush" Color="{x:Static SystemColors.HighlightColor}" />
     <SolidColorBrush x:Key="DangerBrush" Color="{x:Static SystemColors.WindowTextColor}" />

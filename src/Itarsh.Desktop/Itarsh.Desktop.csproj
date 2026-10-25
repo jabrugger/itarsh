@@ -11,7 +11,7 @@
 
   <ItemGroup>
     <Resource Include="..\..\Assets\Branding\Guanaco\itarsh-guanaco-v2.ico" Link="Assets\itarsh.ico" />
-    <Resource Include="..\..\Assets\Branding\Guanaco\itarsh-icono-v2.png" Link="Assets\itarsh-icono.png" />
+    <Resource Include="..\..\Assets\Branding\Guanaco\itarsh-icono-ilustrado.png" Link="Assets\itarsh-icono-ilustrado.png" />
     <Resource Include="..\..\Assets\Branding\Guanaco\itarsh-mascota-v2.png" Link="Assets\itarsh-mascota.png" />
   </ItemGroup>
 
