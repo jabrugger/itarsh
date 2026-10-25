@@ -77,7 +77,7 @@ try
         clock.Stop();
 
         Console.WriteLine($"Modo: escaneo real de {options.ScanPath}");
-        Console.WriteLine($"Archivos: {report.Found:N0} · nuevos: {report.Added:N0} · {report.Duration.TotalSeconds:N1} s");
+        Console.WriteLine($"Archivos: {report.Found:N0} · nuevos: {report.Added:N0} · {report.Duration.TotalMilliseconds:N0} ms");
     }
     else
     {

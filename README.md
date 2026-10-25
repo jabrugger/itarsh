@@ -10,7 +10,7 @@ TeleVault descarga. NomiFix organiza. Itarsh encuentra.
 
 Primera versión con correcciones de identidad y uso: el catálogo distingue archivos iguales salvo acentos, recupera archivos que reaparecen, no inventa renombrados por tamaño y fecha, permite recorrer todos los resultados y busca en todas las carpetas por defecto.
 
-Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 1 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. La suite tiene 74 pruebas.
+Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 1 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. También se completa la interfaz básica: quitar raíces, cancelar escaneos, exclusiones por raíz y resaltado de coincidencias. La suite tiene 98 pruebas.
 
 ## Requisitos
 
@@ -49,8 +49,11 @@ dotnet run --project src/Itarsh.Desktop
 ## Qué hace hoy
 
 - Agrega una o varias carpetas como raíces del catálogo, sin mover ni copiar archivos.
+- Quita una raíz del catálogo con confirmación. Borra sus registros, nunca los archivos del disco.
 - Escanea en segundo plano y guarda nombre, ruta relativa, extensión, tamaño y fechas.
-- Confirma el catálogo por lotes de 500 archivos: lo ya confirmado se puede buscar mientras el escaneo continúa y una cancelación no descarta los lotes anteriores.
+- Permite cancelar un escaneo en curso: los lotes ya confirmados quedan en el catálogo y no se confirman ausencias.
+- Guarda exclusiones por raíz (subcarpetas que no se recorren) y las aplica en el próximo escaneo.
+- Confirma el catálogo por lotes de 500 archivos: lo ya confirmado se puede buscar mientras el escaneo continúa.
 - Reescanea de forma incremental: sólo escribe archivos nuevos, modificados o con la ruta corregida.
 - Cataloga los archivos de OneDrive a petición: sólo se omiten enlaces simbólicos, uniones y puntos de montaje, no cualquier punto de reanálisis.
 - Confirma ausencias únicamente cuando el recorrido terminó completo y sin errores de acceso.
@@ -58,6 +61,7 @@ dotnet run --project src/Itarsh.Desktop
 - Corrige la ruta guardada cuando el nombre real del disco cambia sólo de mayúsculas o de acentos.
 - Marca una raíz como no disponible si la carpeta o la unidad desaparecen, sin dar de baja sus archivos.
 - Busca por fragmentos de nombre o ruta, sin distinguir mayúsculas ni acentos (`añoranza` = `anoranza`), con filtros por carpeta, tipo y fecha de modificación.
+- Resalta en la columna Nombre el fragmento que coincide con la búsqueda, usando `HighlightBrush` del tema y sin desactivar la virtualización.
 - Busca en todas las carpetas por defecto y permite filtrar por una raíz concreta.
 - Mantiene separado el filtro de resultados del selector de la carpeta que se va a escanear.
 - Prioriza coincidencias en el nombre sobre coincidencias en la ruta y ordena de forma estable.
@@ -129,19 +133,37 @@ Medición de referencia en esta máquina (Windows, NTFS, .NET 10, 100 000 archiv
 
 La versión compacta redujo la base de 94,8 MB a 63,1 MB cada 100 000 archivos, manteniendo las latencias. Son mediciones preliminares, no una garantía: los nombres sintéticos son más uniformes que una colección real y el hardware de cada equipo cambia el resultado. El banco existe para comparar cambios y, más adelante, motores.
 
+### Colección real
+
+Medición sobre `c:\temp\test_catalogo` (100 PDF, 142,7 MB), con 20 repeticiones por consulta:
+
+| Métrica | Resultado |
+| --- | --- |
+| Archivos | 100 PDF |
+| Primer escaneo | 37 ms |
+| Base | 0,2 MB |
+| Índice FTS trigram (aprox.) | < 0,1 MB |
+| Primera página sin texto, p95 | 0,4 ms |
+| Nombre o título, p95 | 1,2 ms |
+| Fragmento de nombre, p95 | 0,4 ms |
+| Fragmento de ruta, p95 | 0,8 ms |
+| Consulta mixta larga + corta, p95 | 0,3 ms |
+| Sólo término de 1-2 letras, p95 | 0,3 ms |
+| Paginación por cursor | 0,4 ms por página |
+
+Es una colección chica: sirve para comprobar el comportamiento real de nombres, extensiones y escaneo, no para extrapolar el rendimiento a una biblioteca grande.
+
 ## Limitaciones conocidas
 
 - No se extrae texto de documentos: la búsqueda usa sólo nombre y ruta.
 - No hay vista previa, miniaturas ni proceso `Itarsh.Worker`.
 - No hay integración con NomiFix ni con TeleVault.
 - El escaneo se inicia manualmente; `FileSystemWatcher` todavía no programa trabajos.
-- No hay forma de quitar una raíz desde la interfaz ni exclusiones configurables por raíz.
 - En volúmenes sin identidad nativa fiable, mover o renombrar un archivo lo trata como baja más alta.
 - Los cambios de contenido se detectan por tamaño y fecha; no se calculan hashes de la colección.
 - Una búsqueda compuesta sólo por términos de una o dos letras todavía recorre la tabla.
-- No hay un botón para cancelar un escaneo desde la interfaz; al cerrar la aplicación se conservan los lotes ya confirmados.
-- La base ocupa alrededor de 630 bytes por archivo con 100 000 archivos sintéticos; falta medir una colección real.
-- Las mediciones son preliminares y sintéticas; falta comparar con una colección real y con Firebird.
+- La base ocupa alrededor de 630 bytes por archivo con 100 000 archivos sintéticos; la colección real medida tiene 100 PDF y 0,2 MB de catálogo.
+- Las mediciones cubren 100 000 archivos sintéticos y una colección real de 100 archivos; falta comparar con Firebird.
 
 ## Próximos pasos
 
@@ -150,7 +172,7 @@ La versión compacta redujo la base de 94,8 MB a 63,1 MB cada 100 000 archivos, 
 3. Vista previa bajo demanda con WebView2.
 4. Reconciliación al iniciar, `FileSystemWatcher` agrupado y raíces de red.
 5. Contratos versionados con NomiFix y observación de salidas de TeleVault.
-6. Medir una colección real y comparar SQLite con Firebird usando el banco.
+6. Comparar SQLite con Firebird usando el banco y una colección grande.
 
 ## El nombre
 
