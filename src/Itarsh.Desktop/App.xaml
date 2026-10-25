@@ -1,15 +1,17 @@
 <Application x:Class="Itarsh.Desktop.App"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             xmlns:converters="clr-namespace:Itarsh.Desktop.Converters">
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <Application.Resources>
         <ResourceDictionary>
+            <!--
+                El orden importa: ThemeService reemplaza la base Fluent (0) y
+                los colores (1) al cambiar de tema; los estilos (2) quedan fijos.
+            -->
             <ResourceDictionary.MergedDictionaries>
-                <ResourceDictionary Source="Themes/Theme.xaml" />
+                <ResourceDictionary Source="pack://application:,,,/PresentationFramework.Fluent;component/Themes/Fluent.Light.xaml" />
+                <ResourceDictionary Source="Themes/Colores.Dia.xaml" />
+                <ResourceDictionary Source="Themes/Estilos.xaml" />
             </ResourceDictionary.MergedDictionaries>
-
-            <converters:KindBrushConverter x:Key="KindBrush" />
-            <converters:KindBrushConverter x:Key="KindSoftBrush" Soft="True" />
         </ResourceDictionary>
     </Application.Resources>
 </Application>

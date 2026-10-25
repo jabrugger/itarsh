@@ -38,6 +38,8 @@ public sealed class SearchResultItem
         ? "Archivo"
         : Entry.Extension.ToUpperInvariant();
 
+    public string KindFamily => FileKinds.FamilyOf(Entry.Extension);
+
     public string SizeText => FormatSize(Entry.SizeBytes);
 
     public string ModifiedText => Entry.ModifiedUtc.ToLocalTime().ToString("dd/MM/yyyy HH:mm", CultureInfo.CurrentCulture);

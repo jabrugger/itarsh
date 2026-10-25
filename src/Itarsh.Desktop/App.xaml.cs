@@ -1,3 +1,4 @@
+using System.IO;
 using System.Windows;
 using Itarsh.Core.Abstractions;
 using Itarsh.Core.Services;
@@ -11,6 +12,7 @@ namespace Itarsh.Desktop;
 public partial class App : Application
 {
     private SqliteConnectionFactory? _factory;
+    private ThemeService? _themes;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -22,6 +24,12 @@ public partial class App : Application
             var options = string.IsNullOrWhiteSpace(configuredPath)
                 ? SqliteCatalogOptions.Default
                 : SqliteCatalogOptions.ForFile(configuredPath);
+
+            // Las preferencias viven junto al catálogo, así una base de prueba
+            // aislada tampoco toca las preferencias personales.
+            var settingsPath = Path.Combine(Path.GetDirectoryName(options.DatabasePath)!, "preferencias.json");
+            _themes = new ThemeService(this, settingsPath);
+            _themes.Apply();
 
             _factory = new SqliteConnectionFactory(options);
 
@@ -35,7 +43,7 @@ public partial class App : Application
                 SystemClock.Instance);
 
             var viewModel = new MainViewModel(catalog, new FolderPickerService());
-            var window = new MainWindow { DataContext = viewModel };
+            var window = new MainWindow(_themes) { DataContext = viewModel };
 
             MainWindow = window;
             window.Show();
@@ -56,6 +64,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _themes?.Dispose();
         _factory?.Dispose();
         base.OnExit(e);
     }

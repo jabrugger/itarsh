@@ -1,43 +1,60 @@
-using System.Runtime.InteropServices;
 using System.Windows;
-using System.Windows.Interop;
+using System.Windows.Controls;
+using Itarsh.Desktop.Services;
 
 namespace Itarsh.Desktop;
 
 public partial class MainWindow : Window
 {
-    // DWMWA_CAPTION_COLOR y DWMWA_TEXT_COLOR: sólo tienen efecto en Windows 11.
-    private const int CaptionColorAttribute = 35;
-    private const int CaptionTextColorAttribute = 36;
+    private readonly ThemeService _themes;
 
-    // COLORREF es 0x00BBGGRR: crema #F7F1E8 y marrón #3B2A20.
-    private const int CaptionColor = 0x00E8F1F7;
-    private const int CaptionTextColor = 0x00202A3B;
-
-    public MainWindow()
+    public MainWindow(ThemeService themes)
     {
+        _themes = themes;
         InitializeComponent();
+
+        _themes.ThemeChanged += OnThemeChanged;
+        UpdateThemeMenu();
     }
 
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
-
-        var handle = new WindowInteropHelper(this).Handle;
-        var caption = CaptionColor;
-        var text = CaptionTextColor;
-
-        // Si el sistema no lo admite, la barra queda con el color de Windows.
-        _ = DwmSetWindowAttribute(handle, CaptionColorAttribute, ref caption, sizeof(int));
-        _ = DwmSetWindowAttribute(handle, CaptionTextColorAttribute, ref text, sizeof(int));
+        _themes.ApplyTitleBar(this);
     }
 
     protected override void OnClosed(EventArgs e)
     {
+        _themes.ThemeChanged -= OnThemeChanged;
         (DataContext as IDisposable)?.Dispose();
         base.OnClosed(e);
     }
 
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+    private void OnThemeButtonClick(object sender, RoutedEventArgs e)
+    {
+        ThemeMenu.PlacementTarget = ThemeButton;
+        ThemeMenu.IsOpen = true;
+    }
+
+    private void OnThemeItemClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is MenuItem { Tag: string tag } && Enum.TryParse<ThemePreference>(tag, out var preference))
+        {
+            _themes.SetPreference(preference);
+            UpdateThemeMenu();
+        }
+    }
+
+    private void OnThemeChanged(object? sender, EventArgs e) => UpdateThemeMenu();
+
+    private void UpdateThemeMenu()
+    {
+        foreach (var item in ThemeMenu.Items.OfType<MenuItem>())
+        {
+            item.IsChecked = item.Tag is string tag && tag == _themes.Preference.ToString();
+        }
+
+        // Luna en el tema oscuro, sol en el claro.
+        ThemeGlyph.Text = _themes.AppliedTheme == "Noche" ? "" : "";
+    }
 }

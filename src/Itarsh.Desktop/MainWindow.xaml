@@ -7,8 +7,8 @@
         Height="760"
         MinWidth="960"
         MinHeight="560"
-        Background="{StaticResource AppBackgroundBrush}"
-        Foreground="{StaticResource TextBrush}"
+        Background="{DynamicResource AppBackgroundBrush}"
+        Foreground="{DynamicResource TextBrush}"
         FontFamily="{StaticResource BodyFont}"
         FontSize="13"
         TextOptions.TextFormattingMode="Display"
@@ -47,10 +47,10 @@
                            FontFamily="{StaticResource HeadingFont}"
                            FontSize="30"
                            FontWeight="SemiBold"
-                           Foreground="{StaticResource TextBrush}"
+                           Foreground="{DynamicResource TextBrush}"
                            Margin="0,-4,0,0" />
                 <TextBlock Text="Lo que guardaste, a mano cuando lo buscás."
-                           Foreground="{StaticResource MutedBrush}" />
+                           Foreground="{DynamicResource MutedBrush}" />
             </StackPanel>
 
             <StackPanel Grid.Column="2"
@@ -79,6 +79,25 @@
                         <TextBlock Text="&#xE710;" FontFamily="{StaticResource IconFont}" Margin="0,1,8,0" />
                         <TextBlock Text="Agregar carpeta" />
                     </StackPanel>
+                </Button>
+                <Button x:Name="ThemeButton"
+                        Style="{StaticResource GhostButton}"
+                        Click="OnThemeButtonClick"
+                        ToolTip="Tema"
+                        AutomationProperties.Name="Elegir tema"
+                        Margin="8,0,0,0"
+                        Padding="12,9">
+                    <TextBlock x:Name="ThemeGlyph"
+                               Text="&#xE706;"
+                               FontFamily="{StaticResource IconFont}"
+                               FontSize="16" />
+                    <Button.ContextMenu>
+                        <ContextMenu x:Name="ThemeMenu" Placement="Bottom">
+                            <MenuItem Header="Según Windows" Tag="Sistema" IsCheckable="True" Click="OnThemeItemClick" />
+                            <MenuItem Header="Día patagónico" Tag="Dia" IsCheckable="True" Click="OnThemeItemClick" />
+                            <MenuItem Header="Noche patagónica" Tag="Noche" IsCheckable="True" Click="OnThemeItemClick" />
+                        </ContextMenu>
+                    </Button.ContextMenu>
                 </Button>
             </StackPanel>
         </Grid>
@@ -141,7 +160,7 @@
                             <TextBlock Grid.Column="1"
                                        Text="{Binding Path}"
                                        Margin="8,0,0,0"
-                                       Foreground="{StaticResource MutedBrush}"
+                                       Foreground="{DynamicResource MutedBrush}"
                                        TextTrimming="CharacterEllipsis"
                                        MaxWidth="150" />
                         </Grid>
@@ -153,7 +172,7 @@
                 <TextBlock Text="Actualizar"
                            VerticalAlignment="Center"
                            Margin="0,0,8,0"
-                           Foreground="{StaticResource MutedBrush}" />
+                           Foreground="{DynamicResource MutedBrush}" />
 
                 <ComboBox ItemsSource="{Binding Roots}"
                           SelectedItem="{Binding SelectedScanRoot}"
@@ -172,7 +191,7 @@
                                 <TextBlock Grid.Column="1"
                                            Text="{Binding Path}"
                                            Margin="8,0,0,0"
-                                           Foreground="{StaticResource MutedBrush}"
+                                           Foreground="{DynamicResource MutedBrush}"
                                            TextTrimming="CharacterEllipsis"
                                            MaxWidth="140" />
                             </Grid>
@@ -192,8 +211,7 @@
 
         <!-- Resultados -->
         <Border Grid.Row="3"
-                Style="{StaticResource Card}"
-                Effect="{StaticResource SombraSuave}">
+                Style="{StaticResource Card}">
             <Grid>
                 <DataGrid x:Name="ResultsGrid"
                           ItemsSource="{Binding Results}"
@@ -220,19 +238,16 @@
                                     <TextBlock Text="{Binding Folder}"
                                                TextTrimming="CharacterEllipsis"
                                                ToolTip="{Binding FullPath}"
-                                               Foreground="{StaticResource MutedBrush}" />
+                                               Foreground="{DynamicResource MutedBrush}" />
                                 </DataTemplate>
                             </DataGridTemplateColumn.CellTemplate>
                         </DataGridTemplateColumn>
                         <DataGridTemplateColumn Header="Tipo" Width="84">
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
-                                    <Border Style="{StaticResource KindBadge}"
-                                            Background="{Binding Kind, Converter={StaticResource KindSoftBrush}}">
+                                    <Border Style="{StaticResource KindBadge}">
                                         <TextBlock Text="{Binding Kind}"
-                                                   FontSize="11"
-                                                   FontWeight="Bold"
-                                                   Foreground="{Binding Kind, Converter={StaticResource KindBrush}}" />
+                                                   Style="{StaticResource KindBadgeText}" />
                                     </Border>
                                 </DataTemplate>
                             </DataGridTemplateColumn.CellTemplate>
@@ -244,7 +259,7 @@
                 </DataGrid>
 
                 <!-- Catálogo vacío: el guanaco da la bienvenida -->
-                <Grid Background="{StaticResource SurfaceBrush}" Margin="1,44,1,1">
+                <Grid Background="{DynamicResource SurfaceBrush}" Margin="1,44,1,1">
                     <Grid.Style>
                         <Style TargetType="Grid">
                             <Setter Property="Visibility" Value="Collapsed" />
@@ -274,7 +289,7 @@
                                        FontSize="14"
                                        LineHeight="21"
                                        TextWrapping="Wrap"
-                                       Foreground="{StaticResource MutedBrush}" />
+                                       Foreground="{DynamicResource MutedBrush}" />
                             <Button Style="{StaticResource PrimaryButton}"
                                     Command="{Binding AddRootCommand}"
                                     HorizontalAlignment="Left"
@@ -323,7 +338,7 @@
                     <TextBlock Text="Probá con otra palabra o revisá los filtros."
                                Margin="0,4,0,0"
                                HorizontalAlignment="Center"
-                               Foreground="{StaticResource MutedBrush}" />
+                               Foreground="{DynamicResource MutedBrush}" />
                 </StackPanel>
             </Grid>
         </Border>
@@ -338,7 +353,7 @@
             <StackPanel VerticalAlignment="Center">
                 <TextBlock Text="{Binding StatusMessage}"
                            TextTrimming="CharacterEllipsis"
-                           Foreground="{StaticResource MutedBrush}" />
+                           Foreground="{DynamicResource MutedBrush}" />
                 <ProgressBar IsIndeterminate="True"
                              Margin="0,7,0,0"
                              Visibility="{Binding IsScanning, Converter={StaticResource BoolToVisibility}}" />
@@ -350,11 +365,11 @@
                         VerticalAlignment="Center">
                 <TextBlock Text="{Binding ScannedFiles, StringFormat={}{0:N0} archivos recorridos · }"
                            VerticalAlignment="Center"
-                           Foreground="{StaticResource MutedBrush}"
+                           Foreground="{DynamicResource MutedBrush}"
                            Visibility="{Binding IsScanning, Converter={StaticResource BoolToVisibility}}" />
                 <TextBlock Text="{Binding ResultSummary}"
                            VerticalAlignment="Center"
-                           Foreground="{StaticResource MutedBrush}" />
+                           Foreground="{DynamicResource MutedBrush}" />
                 <Button Command="{Binding LoadMoreCommand}"
                         Margin="12,0,0,0"
                         Padding="14,6"

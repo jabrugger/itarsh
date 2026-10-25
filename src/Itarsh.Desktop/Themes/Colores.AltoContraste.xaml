@@ -1,0 +1,39 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!--
+        Alto contraste de Windows: no se diseña un tema propio, se usan los
+        colores del sistema para respetar la configuración de accesibilidad.
+    -->
+
+    <SolidColorBrush x:Key="AppBackgroundBrush" Color="{x:Static SystemColors.WindowColor}" />
+    <SolidColorBrush x:Key="SurfaceBrush" Color="{x:Static SystemColors.WindowColor}" />
+    <SolidColorBrush x:Key="BorderBrush" Color="{x:Static SystemColors.WindowTextColor}" />
+    <SolidColorBrush x:Key="BorderHoverBrush" Color="{x:Static SystemColors.HighlightColor}" />
+    <SolidColorBrush x:Key="TextBrush" Color="{x:Static SystemColors.WindowTextColor}" />
+    <SolidColorBrush x:Key="MutedBrush" Color="{x:Static SystemColors.WindowTextColor}" />
+    <SolidColorBrush x:Key="AccentBrush" Color="{x:Static SystemColors.HighlightColor}" />
+    <SolidColorBrush x:Key="AccentDarkBrush" Color="{x:Static SystemColors.HighlightColor}" />
+    <SolidColorBrush x:Key="AccentSoftBrush" Color="{x:Static SystemColors.WindowColor}" />
+    <SolidColorBrush x:Key="OnAccentBrush" Color="{x:Static SystemColors.HighlightTextColor}" />
+    <SolidColorBrush x:Key="HighlightBrush" Color="{x:Static SystemColors.HighlightColor}" />
+    <SolidColorBrush x:Key="HighlightSoftBrush" Color="{x:Static SystemColors.HighlightColor}" />
+    <SolidColorBrush x:Key="HoverBrush" Color="{x:Static SystemColors.WindowColor}" />
+    <SolidColorBrush x:Key="PressedBrush" Color="{x:Static SystemColors.HighlightColor}" />
+    <SolidColorBrush x:Key="DangerBrush" Color="{x:Static SystemColors.WindowTextColor}" />
+
+    <SolidColorBrush x:Key="KindDocumentoBrush" Color="{x:Static SystemColors.WindowTextColor}" />
+    <SolidColorBrush x:Key="KindDocumentoSoftBrush" Color="Transparent" />
+    <SolidColorBrush x:Key="KindLibroBrush" Color="{x:Static SystemColors.WindowTextColor}" />
+    <SolidColorBrush x:Key="KindLibroSoftBrush" Color="Transparent" />
+    <SolidColorBrush x:Key="KindImagenBrush" Color="{x:Static SystemColors.WindowTextColor}" />
+    <SolidColorBrush x:Key="KindImagenSoftBrush" Color="Transparent" />
+    <SolidColorBrush x:Key="KindAudioBrush" Color="{x:Static SystemColors.WindowTextColor}" />
+    <SolidColorBrush x:Key="KindAudioSoftBrush" Color="Transparent" />
+    <SolidColorBrush x:Key="KindVideoBrush" Color="{x:Static SystemColors.WindowTextColor}" />
+    <SolidColorBrush x:Key="KindVideoSoftBrush" Color="Transparent" />
+    <SolidColorBrush x:Key="KindOtroBrush" Color="{x:Static SystemColors.WindowTextColor}" />
+    <SolidColorBrush x:Key="KindOtroSoftBrush" Color="Transparent" />
+
+    <DropShadowEffect x:Key="SombraSuave" Opacity="0" />
+</ResourceDictionary>

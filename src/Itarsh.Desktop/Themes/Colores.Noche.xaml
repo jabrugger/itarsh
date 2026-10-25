@@ -1,0 +1,52 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!--
+        Noche patagónica: fondo marrón casi negro, texto crema y acentos un
+        poco más claros para que se lean sobre lo oscuro.
+    -->
+
+    <Color x:Key="SystemAccentColor">#E07A4F</Color>
+    <Color x:Key="SystemAccentColorLight1">#E8916B</Color>
+    <Color x:Key="SystemAccentColorLight2">#EFA988</Color>
+    <Color x:Key="SystemAccentColorLight3">#F5C2A9</Color>
+    <Color x:Key="SystemAccentColorDark1">#C4643B</Color>
+    <Color x:Key="SystemAccentColorDark2">#A3502C</Color>
+    <Color x:Key="SystemAccentColorDark3">#7E3D20</Color>
+
+    <SolidColorBrush x:Key="AppBackgroundBrush" Color="#1E1814" />
+    <SolidColorBrush x:Key="SurfaceBrush" Color="#2A221C" />
+    <SolidColorBrush x:Key="BorderBrush" Color="#3D3229" />
+    <SolidColorBrush x:Key="BorderHoverBrush" Color="#574738" />
+    <SolidColorBrush x:Key="TextBrush" Color="#F1E6D6" />
+    <SolidColorBrush x:Key="MutedBrush" Color="#A8927D" />
+    <SolidColorBrush x:Key="AccentBrush" Color="#E07A4F" />
+    <SolidColorBrush x:Key="AccentDarkBrush" Color="#C4643B" />
+    <SolidColorBrush x:Key="AccentSoftBrush" Color="#3A2A21" />
+    <SolidColorBrush x:Key="OnAccentBrush" Color="#1E1814" />
+    <SolidColorBrush x:Key="HighlightBrush" Color="#E9B24A" />
+    <SolidColorBrush x:Key="HighlightSoftBrush" Color="#3B3020" />
+    <SolidColorBrush x:Key="HoverBrush" Color="#332A23" />
+    <SolidColorBrush x:Key="PressedBrush" Color="#3D3229" />
+    <SolidColorBrush x:Key="DangerBrush" Color="#E5735E" />
+
+    <SolidColorBrush x:Key="KindDocumentoBrush" Color="#EE9670" />
+    <SolidColorBrush x:Key="KindDocumentoSoftBrush" Color="#33EE9670" />
+    <SolidColorBrush x:Key="KindLibroBrush" Color="#EBBE5C" />
+    <SolidColorBrush x:Key="KindLibroSoftBrush" Color="#33EBBE5C" />
+    <SolidColorBrush x:Key="KindImagenBrush" Color="#A6C48C" />
+    <SolidColorBrush x:Key="KindImagenSoftBrush" Color="#33A6C48C" />
+    <SolidColorBrush x:Key="KindAudioBrush" Color="#C4A2D4" />
+    <SolidColorBrush x:Key="KindAudioSoftBrush" Color="#33C4A2D4" />
+    <SolidColorBrush x:Key="KindVideoBrush" Color="#8DB8D4" />
+    <SolidColorBrush x:Key="KindVideoSoftBrush" Color="#338DB8D4" />
+    <SolidColorBrush x:Key="KindOtroBrush" Color="#BCA791" />
+    <SolidColorBrush x:Key="KindOtroSoftBrush" Color="#33BCA791" />
+
+    <DropShadowEffect x:Key="SombraSuave"
+                      BlurRadius="18"
+                      ShadowDepth="2"
+                      Direction="270"
+                      Opacity="0.35"
+                      Color="#000000" />
+</ResourceDictionary>
