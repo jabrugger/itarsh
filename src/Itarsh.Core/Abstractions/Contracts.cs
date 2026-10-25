@@ -19,6 +19,15 @@ public interface ICatalogStore
 
     Task SetRootAvailabilityAsync(Guid rootId, bool isAvailable, CancellationToken cancellationToken = default);
 
+    /// <summary>Quita la raíz y todos sus registros del catálogo. No toca el disco.</summary>
+    Task RemoveRootAsync(Guid rootId, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<string>> GetExclusionsAsync(Guid rootId, CancellationToken cancellationToken = default);
+
+    Task AddExclusionAsync(Guid rootId, string relativePath, CancellationToken cancellationToken = default);
+
+    Task RemoveExclusionAsync(Guid rootId, string relativePath, CancellationToken cancellationToken = default);
+
     Task<IReadOnlyList<ExistingFile>> LoadScanSnapshotAsync(Guid rootId, CancellationToken cancellationToken = default);
 
     /// <summary>

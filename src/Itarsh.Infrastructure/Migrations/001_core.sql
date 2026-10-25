@@ -42,6 +42,13 @@ CREATE INDEX IF NOT EXISTS ix_files_modified ON files (modified_utc);
 CREATE INDEX IF NOT EXISTS ix_files_root_state ON files (root_id, state);
 CREATE INDEX IF NOT EXISTS ix_files_identity ON files (root_id, identity);
 
+CREATE TABLE IF NOT EXISTS root_exclusions (
+    root_id            BLOB NOT NULL REFERENCES roots (id) ON DELETE CASCADE,
+    relative_path      TEXT NOT NULL,
+    relative_path_key  TEXT NOT NULL,
+    PRIMARY KEY (root_id, relative_path_key)
+);
+
 -- FTS con contenido externo: el índice no duplica nombre ni ruta.
 CREATE VIRTUAL TABLE files_fts USING fts5 (
     name_folded,

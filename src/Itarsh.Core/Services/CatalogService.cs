@@ -32,6 +32,24 @@ public sealed class CatalogService
     public Task<IReadOnlyList<CatalogRoot>> GetRootsAsync(CancellationToken cancellationToken = default) =>
         _store.GetRootsAsync(cancellationToken);
 
+    public Task RemoveRootAsync(Guid rootId, CancellationToken cancellationToken = default) =>
+        _store.RemoveRootAsync(rootId, cancellationToken);
+
+    public Task<IReadOnlyList<string>> GetExclusionsAsync(Guid rootId, CancellationToken cancellationToken = default) =>
+        _store.GetExclusionsAsync(rootId, cancellationToken);
+
+    public Task AddExclusionAsync(Guid rootId, string relativePath, CancellationToken cancellationToken = default)
+    {
+        var normalized = RootPath.NormalizeRelativeDirectory(relativePath);
+        return _store.AddExclusionAsync(rootId, normalized, cancellationToken);
+    }
+
+    public Task RemoveExclusionAsync(Guid rootId, string relativePath, CancellationToken cancellationToken = default)
+    {
+        var normalized = RootPath.NormalizeRelativeDirectory(relativePath);
+        return _store.RemoveExclusionAsync(rootId, normalized, cancellationToken);
+    }
+
     public async Task<CatalogRoot> AddRootAsync(string path, CancellationToken cancellationToken = default)
     {
         var normalized = RootPath.Normalize(path);
@@ -65,9 +83,16 @@ public sealed class CatalogService
         await _store.SetRootAvailabilityAsync(rootId, true, cancellationToken).ConfigureAwait(false);
 
         var snapshot = await _store.LoadScanSnapshotAsync(rootId, cancellationToken).ConfigureAwait(false);
+        var exclusions = await _store.GetExclusionsAsync(rootId, cancellationToken).ConfigureAwait(false);
+        var options = FileEnumerationOptions.Default with
+        {
+            ExcludedRelativePathKeys = exclusions
+                .Select(SearchText.PathKey)
+                .ToHashSet(StringComparer.Ordinal)
+        };
 
         return await Task.Run(
-            () => ScanCoreAsync(root, snapshot, progress, started, cancellationToken),
+            () => ScanCoreAsync(root, snapshot, options, progress, started, cancellationToken),
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -79,6 +104,7 @@ public sealed class CatalogService
     private async Task<ScanReport> ScanCoreAsync(
         CatalogRoot root,
         IReadOnlyList<ExistingFile> snapshot,
+        FileEnumerationOptions options,
         IProgress<int>? progress,
         Stopwatch started,
         CancellationToken cancellationToken)
@@ -99,7 +125,7 @@ public sealed class CatalogService
         var completed = false;
 
         await foreach (var batch in _enumerator
-            .EnumerateAsync(root.Path, FileEnumerationOptions.Default, knownIdentities, progress, cancellationToken)
+            .EnumerateAsync(root.Path, options, knownIdentities, progress, cancellationToken)
             .ConfigureAwait(false))
         {
             cancellationToken.ThrowIfCancellationRequested();

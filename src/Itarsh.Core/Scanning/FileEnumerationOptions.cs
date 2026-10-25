@@ -21,5 +21,10 @@ public sealed record FileEnumerationOptions
         "System Volume Information"
     };
 
+    /// <summary>Rutas relativas a la raíz que no deben recorrerse.</summary>
+    public IReadOnlySet<string> ExcludedRelativePathKeys { get; init; } = new HashSet<string>(StringComparer.Ordinal);
+
     public bool IsExcludedDirectory(string name) => ExcludedDirectoryNames.Contains(name);
+
+    public bool IsExcludedRelativePath(string pathKey) => ExcludedRelativePathKeys.Contains(pathKey);
 }

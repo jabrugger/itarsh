@@ -223,6 +223,48 @@ public sealed class SqliteCatalogTests
         Assert.DoesNotContain(second.Hits, hit => hit.Entry.Name == "b.pdf");
     }
 
+    [Fact]
+    public async Task RootExclusions_AreIdempotentAndRemovedWithTheirRoot()
+    {
+        using var catalog = new TempCatalog();
+        var first = await catalog.Store.AddRootAsync(catalog.CreateFolder("primera"));
+        var second = await catalog.Store.AddRootAsync(catalog.CreateFolder("segunda"));
+
+        await catalog.Store.AddExclusionAsync(first.Id, "cache");
+        await catalog.Store.AddExclusionAsync(first.Id, "CACHE");
+        await catalog.Store.AddExclusionAsync(first.Id, "sub/temp");
+
+        var exclusions = await catalog.Store.GetExclusionsAsync(first.Id);
+        Assert.Equal(new[] { "cache", "sub\\temp" }, exclusions);
+
+        await catalog.Store.RemoveExclusionAsync(first.Id, "cache");
+        Assert.Equal(new[] { "sub\\temp" }, await catalog.Store.GetExclusionsAsync(first.Id));
+
+        await catalog.Store.RemoveRootAsync(first.Id);
+
+        Assert.Empty(await catalog.Store.GetExclusionsAsync(first.Id));
+        Assert.Equal(second.Id, Assert.Single(await catalog.Store.GetRootsAsync()).Id);
+    }
+
+    [Fact]
+    public async Task RemoveRoot_DeletesCatalogEntriesButKeepsFilesOnDisk()
+    {
+        using var catalog = new TempCatalog();
+        var folder = catalog.CreateFolder("biblioteca");
+        var path = catalog.WriteFile("biblioteca/alfa.pdf", "contenido");
+        var root = await catalog.Store.AddRootAsync(folder);
+
+        await ApplyAsync(catalog, root.Id, TestFiles.File("alfa.pdf"));
+        Assert.Single((await catalog.Search.SearchAsync(new SearchQuery { Text = "alfa" })).Hits);
+
+        await catalog.Store.RemoveRootAsync(root.Id);
+
+        Assert.Empty(await catalog.Store.GetRootsAsync());
+        Assert.Empty((await catalog.Search.SearchAsync(new SearchQuery { Text = "alfa" })).Hits);
+        Assert.True(File.Exists(path));
+        Assert.Equal("contenido", await File.ReadAllTextAsync(path));
+    }
+
     private static async Task ApplyAsync(TempCatalog catalog, Guid rootId, params ScannedFile[] files)
     {
         var snapshot = await catalog.Store.LoadScanSnapshotAsync(rootId);

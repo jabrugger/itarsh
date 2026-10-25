@@ -178,6 +178,107 @@ public sealed class SqliteCatalogStore : ICatalogStore
         }
     }
 
+    public async Task RemoveRootAsync(Guid rootId, CancellationToken cancellationToken = default)
+    {
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            using var connection = _factory.Open();
+            using var transaction = connection.BeginTransaction();
+
+            using (var command = connection.CreateCommand())
+            {
+                command.Transaction = transaction;
+                command.CommandText = """
+                    DELETE FROM files WHERE root_id = $id;
+                    DELETE FROM root_exclusions WHERE root_id = $id;
+                    DELETE FROM roots WHERE id = $id;
+                    """;
+                command.Add("$id", SqliteValues.Blob(rootId));
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            transaction.Commit();
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<string>> GetExclusionsAsync(Guid rootId, CancellationToken cancellationToken = default)
+    {
+        using var connection = _factory.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT relative_path
+              FROM root_exclusions
+             WHERE root_id = $id
+             ORDER BY relative_path_key;
+            """;
+        command.Add("$id", SqliteValues.Blob(rootId));
+
+        var exclusions = new List<string>();
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            exclusions.Add(reader.GetString(0));
+        }
+
+        return exclusions;
+    }
+
+    public async Task AddExclusionAsync(Guid rootId, string relativePath, CancellationToken cancellationToken = default)
+    {
+        var normalized = RootPath.NormalizeRelativeDirectory(relativePath);
+
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            using var connection = _factory.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                INSERT OR IGNORE INTO root_exclusions (root_id, relative_path, relative_path_key)
+                VALUES ($root, $path, $key);
+                """;
+            command.Add("$root", SqliteValues.Blob(rootId));
+            command.Add("$path", normalized);
+            command.Add("$key", SearchText.PathKey(normalized));
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task RemoveExclusionAsync(Guid rootId, string relativePath, CancellationToken cancellationToken = default)
+    {
+        var normalized = RootPath.NormalizeRelativeDirectory(relativePath);
+
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            using var connection = _factory.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                DELETE FROM root_exclusions
+                 WHERE root_id = $root AND relative_path_key = $key;
+                """;
+            command.Add("$root", SqliteValues.Blob(rootId));
+            command.Add("$key", SearchText.PathKey(normalized));
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
     public async Task<IReadOnlyList<ExistingFile>> LoadScanSnapshotAsync(Guid rootId, CancellationToken cancellationToken = default)
     {
         using var connection = _factory.Open();

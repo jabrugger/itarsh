@@ -307,6 +307,35 @@ public sealed class CatalogServiceTests
     }
 
     [Fact]
+    public async Task Scan_AppliesAndRemovesRootExclusions()
+    {
+        using var catalog = new TempCatalog();
+        var folder = catalog.CreateFolder("biblioteca");
+        catalog.WriteFile("biblioteca/visible.txt", "visible");
+        var hidden = catalog.WriteFile("biblioteca/oculta/adentro.txt", "oculto");
+
+        var service = CreateService(catalog);
+        var root = await service.AddRootAsync(folder);
+        var initial = await service.ScanAsync(root.Id);
+        Assert.Equal(2, initial.Found);
+
+        await service.AddExclusionAsync(root.Id, "oculta");
+        var excluded = await service.ScanAsync(root.Id);
+
+        Assert.Equal(1, excluded.Found);
+        Assert.Equal(1, excluded.Missing);
+        Assert.Empty((await service.SearchAsync(new SearchQuery { Text = "adentro" })).Hits);
+        Assert.True(File.Exists(hidden));
+
+        await service.RemoveExclusionAsync(root.Id, "oculta");
+        var restored = await service.ScanAsync(root.Id);
+
+        Assert.Equal(2, restored.Found);
+        Assert.Equal(1, restored.Restored);
+        Assert.Single((await service.SearchAsync(new SearchQuery { Text = "adentro" })).Hits);
+    }
+
+    [Fact]
     public async Task Rescan_HardLinkDoesNotStealIdFromExistingFile()
     {
         using var catalog = new TempCatalog();

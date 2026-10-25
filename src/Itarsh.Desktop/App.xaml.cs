@@ -42,7 +42,12 @@ public partial class App : Application
                 new SqliteSearchService(_factory),
                 SystemClock.Instance);
 
-            var viewModel = new MainViewModel(catalog, new FolderPickerService());
+            var folderPicker = new FolderPickerService();
+            var viewModel = new MainViewModel(
+                catalog,
+                folderPicker,
+                new ConfirmationService(),
+                new ExclusionsDialogService(catalog, folderPicker));
             var window = new MainWindow(_themes) { DataContext = viewModel };
 
             MainWindow = window;

@@ -1,9 +1,12 @@
 using Itarsh.Core.Abstractions;
+using Itarsh.Core.Model;
+using Itarsh.Core.Scanning;
 using Itarsh.Core.Search;
 using Itarsh.Core.Services;
 using Itarsh.Desktop.Services;
 using Itarsh.Desktop.ViewModels;
 using Itarsh.Infrastructure.FileSystem;
+using System.Runtime.CompilerServices;
 using Xunit;
 
 namespace Itarsh.Tests;
@@ -145,7 +148,9 @@ public sealed class MainViewModelTests
                 new FileSystemEnumerator(new WindowsFileIdentityReader()),
                 delayingSearch,
                 SystemClock.Instance),
-            new NullFolderPicker());
+            new NullFolderPicker(),
+            new AllowConfirmationService(),
+            new RecordingExclusionsDialog());
 
         await viewModel.InitializeAsync();
         Assert.Equal(200, viewModel.Results.Count);
@@ -161,6 +166,95 @@ public sealed class MainViewModelTests
 
         Assert.Equal(5, viewModel.Results.Count);
         Assert.All(viewModel.Results, item => Assert.Equal(smallRoot.Id, item.Entry.RootId));
+
+        viewModel.Dispose();
+    }
+
+    [Fact]
+    public async Task RemoveRoot_WhenConfirmed_ClearsCatalogAndKeepsFile()
+    {
+        using var catalog = new TempCatalog();
+        await AddScannedRootAsync(catalog, "biblioteca", "alfa.pdf");
+        var file = Path.Combine(catalog.Directory, "biblioteca", "alfa.pdf");
+
+        var viewModel = CreateViewModel(catalog);
+        await viewModel.InitializeAsync();
+
+        await viewModel.RemoveSelectedRootAsync();
+
+        Assert.Empty(viewModel.Roots);
+        Assert.Empty(viewModel.Results);
+        Assert.True(File.Exists(file));
+        Assert.Contains("intactos", viewModel.StatusMessage, StringComparison.Ordinal);
+
+        viewModel.Dispose();
+    }
+
+    [Fact]
+    public async Task RemoveRoot_WhenCanceled_KeepsCatalog()
+    {
+        using var catalog = new TempCatalog();
+        await AddScannedRootAsync(catalog, "biblioteca", "alfa.pdf");
+        var file = Path.Combine(catalog.Directory, "biblioteca", "alfa.pdf");
+
+        var viewModel = CreateViewModel(catalog, new RejectConfirmationService());
+        await viewModel.InitializeAsync();
+
+        await viewModel.RemoveSelectedRootAsync();
+
+        Assert.Single(viewModel.Roots);
+        Assert.Single(viewModel.Results);
+        Assert.True(File.Exists(file));
+
+        viewModel.Dispose();
+    }
+
+    [Fact]
+    public async Task CancelScan_StopsScanAndKeepsCatalogAvailable()
+    {
+        using var catalog = new TempCatalog();
+        await AddScannedRootAsync(catalog, "biblioteca", "alfa.pdf");
+
+        var enumerator = new BlockingEnumerator();
+        var viewModel = new MainViewModel(
+            new CatalogService(catalog.Store, enumerator, catalog.Search, SystemClock.Instance),
+            new NullFolderPicker(),
+            new AllowConfirmationService(),
+            new RecordingExclusionsDialog());
+
+        await viewModel.InitializeAsync();
+        Assert.NotNull(viewModel.SelectedScanRoot);
+
+        var scanTask = viewModel.ScanSelectedAsync();
+        await enumerator.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(viewModel.CancelScanCommand.CanExecute(null));
+        viewModel.CancelScanCommand.Execute(null);
+
+        await scanTask;
+
+        Assert.False(viewModel.IsScanning);
+        Assert.False(viewModel.CancelScanCommand.CanExecute(null));
+        Assert.Contains("cancelado", viewModel.StatusMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(viewModel.Results, item => item.Name == "alfa.pdf");
+
+        viewModel.Dispose();
+    }
+
+    [Fact]
+    public async Task ManageExclusions_OpensDialogForSelectedRoot()
+    {
+        using var catalog = new TempCatalog();
+        await AddScannedRootAsync(catalog, "biblioteca", "alfa.pdf");
+
+        var dialog = new RecordingExclusionsDialog();
+        var viewModel = CreateViewModel(catalog, exclusionsDialog: dialog);
+        await viewModel.InitializeAsync();
+
+        viewModel.ManageExclusionsCommand.Execute(null);
+
+        Assert.NotNull(dialog.LastRoot);
+        Assert.Equal(viewModel.SelectedScanRoot?.Id, dialog.LastRoot?.Id);
 
         viewModel.Dispose();
     }
@@ -194,13 +288,18 @@ public sealed class MainViewModelTests
         viewModel.Dispose();
     }
 
-    private static MainViewModel CreateViewModel(TempCatalog catalog) => new(
+    private static MainViewModel CreateViewModel(
+        TempCatalog catalog,
+        IConfirmationService? confirmation = null,
+        IExclusionsDialog? exclusionsDialog = null) => new(
         new CatalogService(
             catalog.Store,
             new FileSystemEnumerator(new WindowsFileIdentityReader()),
             catalog.Search,
             SystemClock.Instance),
-        new NullFolderPicker());
+        new NullFolderPicker(),
+        confirmation ?? new AllowConfirmationService(),
+        exclusionsDialog ?? new RecordingExclusionsDialog());
 
     private static async Task<Itarsh.Core.Model.CatalogRoot> AddScannedRootAsync(
         TempCatalog catalog,
@@ -233,6 +332,40 @@ public sealed class MainViewModelTests
     private sealed class NullFolderPicker : IFolderPicker
     {
         public string? PickFolder(string? initialPath) => null;
+    }
+
+    private sealed class AllowConfirmationService : IConfirmationService
+    {
+        public bool Confirm(string title, string message) => true;
+    }
+
+    private sealed class RejectConfirmationService : IConfirmationService
+    {
+        public bool Confirm(string title, string message) => false;
+    }
+
+    private sealed class RecordingExclusionsDialog : IExclusionsDialog
+    {
+        public CatalogRoot? LastRoot { get; private set; }
+
+        public void Show(CatalogRoot root) => LastRoot = root;
+    }
+
+    private sealed class BlockingEnumerator : IFileEnumerator
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async IAsyncEnumerable<FileEnumerationBatch> EnumerateAsync(
+            string rootPath,
+            FileEnumerationOptions options,
+            IReadOnlySet<string> pathKeysWithKnownIdentity,
+            IProgress<int>? progress = null,
+            [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            Started.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            yield break;
+        }
     }
 
     /// <summary>Bloquea las páginas siguientes para probar el descarte de respuestas viejas.</summary>

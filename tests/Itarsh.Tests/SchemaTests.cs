@@ -22,6 +22,7 @@ public sealed class SchemaTests
         Assert.Equal("INTEGER", (string)Scalar(connection, "SELECT type FROM pragma_table_info('files') WHERE name = 'created_utc';"));
         Assert.Equal(1L, (long)Scalar(connection, "SELECT COUNT(*) FROM pragma_table_info('files') WHERE name = 'relative_path_key';"));
         Assert.Equal(0L, (long)Scalar(connection, "SELECT COUNT(*) FROM pragma_table_info('roots') WHERE name = 'path_folded';"));
+        Assert.Equal(1L, (long)Scalar(connection, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'root_exclusions';"));
 
         var ftsSql = (string)Scalar(connection, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'files_fts';")!;
         Assert.Contains("content = 'files'", ftsSql, StringComparison.Ordinal);

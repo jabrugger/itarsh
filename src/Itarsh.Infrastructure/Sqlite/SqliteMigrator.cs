@@ -43,6 +43,13 @@ public static class SqliteMigrator
                         "Al no existir catálogos reales, eliminá catalog.db y volvé a abrir la aplicación.");
                 }
 
+                if (!TableExists(connection, "root_exclusions"))
+                {
+                    throw new InvalidOperationException(
+                        "La base fue creada por una versión anterior del esquema compacto y no tiene la tabla root_exclusions. " +
+                        "Al no existir catálogos reales, eliminá catalog.db y volvé a abrir la aplicación.");
+                }
+
                 return;
             }
 

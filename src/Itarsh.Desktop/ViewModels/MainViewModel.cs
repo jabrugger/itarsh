@@ -15,9 +15,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private readonly CatalogService _catalog;
     private readonly IFolderPicker _folderPicker;
+    private readonly IConfirmationService _confirmation;
+    private readonly IExclusionsDialog _exclusionsDialog;
     private readonly CancellationTokenSource _lifetime = new();
 
     private CancellationTokenSource? _searchCts;
+    private CancellationTokenSource? _scanCts;
     private SearchCursor? _nextCursor;
     private string _searchText = string.Empty;
     private RootFilterOption _selectedRootFilter = RootFilterOption.All;
@@ -35,14 +38,23 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private bool _suppressSearch;
     private bool _disposed;
 
-    public MainViewModel(CatalogService catalog, IFolderPicker folderPicker)
+    public MainViewModel(
+        CatalogService catalog,
+        IFolderPicker folderPicker,
+        IConfirmationService confirmation,
+        IExclusionsDialog exclusionsDialog)
     {
         _catalog = catalog;
         _folderPicker = folderPicker;
+        _confirmation = confirmation;
+        _exclusionsDialog = exclusionsDialog;
         _selectedTypeFilter = TypeFilters[0];
 
         AddRootCommand = new AsyncRelayCommand(AddRootAsync, () => !IsScanning);
         ScanCommand = new AsyncRelayCommand(ScanSelectedAsync, () => !IsScanning && SelectedScanRoot is not null);
+        CancelScanCommand = new RelayCommand(CancelScan, () => IsScanning);
+        RemoveRootCommand = new AsyncRelayCommand(RemoveSelectedRootAsync, () => !IsScanning && SelectedScanRoot is not null);
+        ManageExclusionsCommand = new RelayCommand(ShowExclusions, () => !IsScanning && SelectedScanRoot is not null);
         RefreshCommand = new AsyncRelayCommand(RefreshAsync);
         LoadMoreCommand = new AsyncRelayCommand(LoadMoreAsync, () => CanLoadMore);
         OpenCommand = new RelayCommand(OpenSelected, () => SelectedResult is not null);
@@ -60,6 +72,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public AsyncRelayCommand AddRootCommand { get; }
 
     public AsyncRelayCommand ScanCommand { get; }
+
+    public RelayCommand CancelScanCommand { get; }
+
+    public AsyncRelayCommand RemoveRootCommand { get; }
+
+    public RelayCommand ManageExclusionsCommand { get; }
 
     public AsyncRelayCommand RefreshCommand { get; }
 
@@ -106,6 +124,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             if (SetProperty(ref _selectedScanRoot, value))
             {
                 ScanCommand.RaiseCanExecuteChanged();
+                RemoveRootCommand.RaiseCanExecuteChanged();
+                ManageExclusionsCommand.RaiseCanExecuteChanged();
             }
         }
     }
@@ -156,6 +176,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             {
                 AddRootCommand.RaiseCanExecuteChanged();
                 ScanCommand.RaiseCanExecuteChanged();
+                CancelScanCommand.RaiseCanExecuteChanged();
+                RemoveRootCommand.RaiseCanExecuteChanged();
+                ManageExclusionsCommand.RaiseCanExecuteChanged();
             }
         }
     }
@@ -302,6 +325,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             return;
         }
 
+        using var scanCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        _scanCts = scanCts;
+
         IsScanning = true;
         ScannedFiles = 0;
         StatusMessage = $"Escaneando {root.Path}…";
@@ -309,7 +335,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         try
         {
             var progress = new Progress<int>(count => ScannedFiles = count);
-            var report = await _catalog.ScanAsync(root.Id, progress, _lifetime.Token);
+            var report = await _catalog.ScanAsync(root.Id, progress, scanCts.Token);
 
             StatusMessage = FormatReport(report);
             await ReloadRootsAsync(root.Id, SelectedRootFilter.RootId);
@@ -322,6 +348,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
         catch (OperationCanceledException)
         {
+            if (!_lifetime.IsCancellationRequested)
+            {
+                await ReloadRootsAsync(root.Id, SelectedRootFilter.RootId);
+                await StartSearchAsync(debounce: false);
+                StatusMessage = "Escaneo cancelado. Se conservaron los archivos ya confirmados; no se marcaron ausencias.";
+            }
         }
         catch (Exception exception)
         {
@@ -329,7 +361,54 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         }
         finally
         {
+            if (ReferenceEquals(_scanCts, scanCts))
+            {
+                _scanCts = null;
+            }
+
             IsScanning = false;
+        }
+    }
+
+    private void CancelScan() => _scanCts?.Cancel();
+
+    public async Task RemoveSelectedRootAsync()
+    {
+        if (SelectedScanRoot is not { } root)
+        {
+            return;
+        }
+
+        var message =
+            $"Se quitarán del catálogo todos los registros de:\n\n{root.Path}\n\n" +
+            "Los archivos y carpetas del disco no se modifican. ¿Quitar esta carpeta del catálogo?";
+
+        if (!_confirmation.Confirm("Quitar carpeta del catálogo", message))
+        {
+            return;
+        }
+
+        try
+        {
+            await _catalog.RemoveRootAsync(root.Id, _lifetime.Token);
+            await ReloadRootsAsync(scanRootId: null, filterRootId: SelectedRootFilter.RootId);
+            await StartSearchAsync(debounce: false);
+            StatusMessage = $"Se quitó la carpeta del catálogo: {root.Path}. Los archivos del disco siguen intactos.";
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception exception)
+        {
+            StatusMessage = $"No se pudo quitar la carpeta: {exception.Message}";
+        }
+    }
+
+    private void ShowExclusions()
+    {
+        if (SelectedScanRoot is { } root)
+        {
+            _exclusionsDialog.Show(root);
         }
     }
 
@@ -557,7 +636,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _disposed = true;
         _lifetime.Cancel();
         _searchCts?.Cancel();
+        _scanCts?.Cancel();
         _searchCts?.Dispose();
+        _scanCts?.Dispose();
         _lifetime.Dispose();
     }
 }

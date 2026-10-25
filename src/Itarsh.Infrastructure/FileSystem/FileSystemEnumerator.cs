@@ -84,7 +84,10 @@ public sealed class FileSystemEnumerator : IFileEnumerator
 
                 if (entry is DirectoryInfo directory)
                 {
-                    if (!options.IsExcludedDirectory(directory.Name))
+                    var relativeDirectory = Path.GetRelativePath(root, directory.FullName);
+
+                    if (!options.IsExcludedDirectory(directory.Name)
+                        && !options.IsExcludedRelativePath(SearchText.PathKey(relativeDirectory)))
                     {
                         pending.Push(directory.FullName);
                     }

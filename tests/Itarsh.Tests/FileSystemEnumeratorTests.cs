@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Itarsh.Core.Abstractions;
 using Itarsh.Core.Scanning;
+using Itarsh.Core.Text;
 using Itarsh.Infrastructure.FileSystem;
 using Xunit;
 
@@ -87,6 +88,33 @@ public sealed class FileSystemEnumeratorTests
             {
             }
         }
+    }
+
+    [Fact]
+    public async Task Enumerate_SkipsExcludedRelativeDirectories()
+    {
+        using var catalog = new TempCatalog();
+        var root = catalog.CreateFolder("biblioteca");
+        catalog.WriteFile("biblioteca/visible.txt");
+        catalog.WriteFile("biblioteca/ignorada/adentro.txt");
+        catalog.WriteFile("biblioteca/ignorada/sub/otro.txt");
+        catalog.WriteFile("biblioteca/padre/keep/queda.txt");
+        catalog.WriteFile("biblioteca/padre/temp/fuera.txt");
+
+        var options = FileEnumerationOptions.Default with
+        {
+            ExcludedRelativePathKeys = new HashSet<string>(StringComparer.Ordinal)
+            {
+                SearchText.PathKey("ignorada"),
+                SearchText.PathKey("padre\\temp")
+            }
+        };
+
+        var result = await EnumerateAsync(root, options);
+
+        Assert.Equal(
+            new[] { Path.Combine("padre", "keep", "queda.txt"), "visible.txt" },
+            result.Files.Select(file => file.RelativePath).OrderBy(path => path, StringComparer.Ordinal));
     }
 
     [Fact]
