@@ -19,20 +19,7 @@ public static class SearchText
             return string.Empty;
         }
 
-        var decomposed = value.Normalize(NormalizationForm.FormD);
-        var builder = new StringBuilder(decomposed.Length);
-
-        foreach (var character in decomposed)
-        {
-            if (CharUnicodeInfo.GetUnicodeCategory(character) == UnicodeCategory.NonSpacingMark)
-            {
-                continue;
-            }
-
-            builder.Append(char.ToLowerInvariant(character));
-        }
-
-        return builder.ToString().Normalize(NormalizationForm.FormC);
+        return FoldWithMap(value).Folded;
     }
 
     /// <summary>
@@ -128,8 +115,8 @@ public static class SearchText
 
                 if (lastFolded < map.Count)
                 {
-                    var start = map[index];
-                    var end = map[lastFolded] + 1;
+                    var start = map[index].Start;
+                    var end = map[lastFolded].End;
 
                     if (end > start)
                     {
@@ -169,30 +156,109 @@ public static class SearchText
     }
 
     /// <summary>
-    /// Plegado con un mapa de cada carácter plegado a su índice en el texto
-    /// original. Se usa para resaltar sin perder la posición real.
+    /// Plegado con un mapa de cada unidad UTF-16 plegada al rango del elemento
+    /// de texto original. Trabaja por graphemes para no dividir pares
+    /// sustitutos ni dejar marcas combinadas sueltas.
     /// </summary>
-    private static (string Folded, IReadOnlyList<int> Map) FoldWithMap(string text)
+    private static (string Folded, IReadOnlyList<FoldMapEntry> Map) FoldWithMap(string text)
     {
-        var builder = new StringBuilder(text.Length);
-        var map = new List<int>(text.Length);
-
-        for (var index = 0; index < text.Length; index++)
+        if (!NeedsGraphemeFold(text))
         {
-            var decomposed = text[index].ToString().Normalize(NormalizationForm.FormD);
+            return FoldChars(text);
+        }
 
-            foreach (var character in decomposed)
+        var builder = new StringBuilder(text.Length);
+        var map = new List<FoldMapEntry>(text.Length);
+        var enumerator = StringInfo.GetTextElementEnumerator(text);
+
+        while (enumerator.MoveNext())
+        {
+            var elementStart = enumerator.ElementIndex;
+            var element = (string)enumerator.GetTextElement();
+            var elementEnd = elementStart + element.Length;
+
+            var decomposed = element.Normalize(NormalizationForm.FormD);
+
+            foreach (var rune in decomposed.EnumerateRunes())
             {
-                if (CharUnicodeInfo.GetUnicodeCategory(character) == UnicodeCategory.NonSpacingMark)
+                if (IsMark(rune))
                 {
                     continue;
                 }
 
-                builder.Append(char.ToLowerInvariant(character));
-                map.Add(index);
+                var lower = Rune.ToLowerInvariant(rune);
+
+                if (IsMark(lower))
+                {
+                    continue;
+                }
+
+                var before = builder.Length;
+                builder.Append(lower);
+
+                // Un rune no BMP ocupa dos unidades UTF-16; ambas apuntan al
+                // elemento original completo.
+                for (var index = before; index < builder.Length; index++)
+                {
+                    map.Add(new FoldMapEntry(elementStart, elementEnd));
+                }
             }
         }
 
         return (builder.ToString(), map);
     }
+
+    private static bool NeedsGraphemeFold(string text)
+    {
+        foreach (var character in text)
+        {
+            if (char.IsSurrogate(character)
+                || CharUnicodeInfo.GetUnicodeCategory(character) is UnicodeCategory.NonSpacingMark
+                    or UnicodeCategory.EnclosingMark)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static (string Folded, IReadOnlyList<FoldMapEntry> Map) FoldChars(string text)
+    {
+        var builder = new StringBuilder(text.Length);
+        var map = new List<FoldMapEntry>(text.Length);
+
+        for (var index = 0; index < text.Length; index++)
+        {
+            var character = text[index];
+
+            if (character < 128)
+            {
+                builder.Append(char.ToLowerInvariant(character));
+                map.Add(new FoldMapEntry(index, index + 1));
+                continue;
+            }
+
+            var decomposed = character.ToString().Normalize(NormalizationForm.FormD);
+
+            foreach (var part in decomposed)
+            {
+                if (CharUnicodeInfo.GetUnicodeCategory(part) is UnicodeCategory.NonSpacingMark
+                    or UnicodeCategory.EnclosingMark)
+                {
+                    continue;
+                }
+
+                builder.Append(char.ToLowerInvariant(part));
+                map.Add(new FoldMapEntry(index, index + 1));
+            }
+        }
+
+        return (builder.ToString(), map);
+    }
+
+    private static bool IsMark(Rune rune) =>
+        Rune.GetUnicodeCategory(rune) is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark;
+
+    private readonly record struct FoldMapEntry(int Start, int End);
 }
