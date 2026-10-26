@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Globalization;
 using System.Text;
 using Microsoft.Data.Sqlite;
@@ -7,58 +8,122 @@ namespace Itarsh.Bench.Content;
 
 public static class ContentBenchmark
 {
-    public static async Task<int> RunAsync(string[] args)
+    public static Task<int> RunAsync(string[] args)
     {
         var options = ContentBenchOptions.Parse(args);
 
         if (options.ShowHelp)
         {
             Console.WriteLine(options.HelpText);
-            return 0;
+            return Task.FromResult(0);
         }
 
         if (!Directory.Exists(options.InputPath))
         {
             Console.Error.WriteLine($"No existe la carpeta de entrada: {options.InputPath}");
-            return 2;
+            return Task.FromResult(2);
         }
 
-        var allEpubs = Directory
+        var allFiles = Directory
             .EnumerateFiles(options.InputPath, "*", SearchOption.AllDirectories)
-            .Where(path => Path.GetExtension(path).Equals(".epub", StringComparison.OrdinalIgnoreCase))
+            .Where(path => IsSupported(path))
             .OrderBy(path => path, StringComparer.Ordinal)
             .ToList();
 
-        if (allEpubs.Count == 0)
+        if (allFiles.Count == 0)
         {
-            Console.Error.WriteLine("No se encontraron EPUB en la carpeta de entrada.");
-            return 2;
+            Console.Error.WriteLine("No se encontraron EPUB ni PDF en la carpeta de entrada.");
+            return Task.FromResult(2);
         }
 
-        var selected = SelectSample(allEpubs, options.SampleSize, options.Seed);
+        var selected = SelectSample(allFiles, options.SampleSize, options.Seed);
         var runDirectory = Path.Combine(
             options.OutputPath,
             "run-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture));
+        var corpusDirectory = Path.Combine(runDirectory, "corpus");
 
         Directory.CreateDirectory(runDirectory);
+        Directory.CreateDirectory(corpusDirectory);
 
+        using var runMonitor = new ResourceMonitor(runDirectory);
+        var exit = 1;
+
+        try
+        {
+            exit = RunCore(options, selected, allFiles.Count, runDirectory, corpusDirectory, runMonitor);
+            return Task.FromResult(exit);
+        }
+        finally
+        {
+            // El corpus extraído no se conserva: es material temporal con
+            // contenido de los documentos.
+            TryDeleteDirectory(corpusDirectory);
+
+            if (!options.Keep)
+            {
+                TryDeleteDirectory(runDirectory);
+            }
+        }
+    }
+
+    private static int RunCore(
+        ContentBenchOptions options,
+        IReadOnlyList<string> selected,
+        int foundCount,
+        string runDirectory,
+        string corpusDirectory,
+        ResourceMonitor runMonitor)
+    {
         Console.WriteLine($"Modo contenido · entrada: {options.InputPath}");
-        Console.WriteLine($"EPUB encontrados: {allEpubs.Count:N0} · seleccionados: {selected.Count:N0} · semilla: {options.Seed}");
+        Console.WriteLine(
+            $"Archivos encontrados: {foundCount:N0} · seleccionados: {selected.Count:N0} · " +
+            $"semilla: {options.Seed}");
         Console.WriteLine($"Salida: {runDirectory}");
         Console.WriteLine();
 
         var extractionWatch = Stopwatch.StartNew();
         var outcomes = new List<ExtractionOutcome>();
-        var processed = new List<ExtractedContent>();
+        var documents = new List<ExtractedDocument>();
+        var pageRows = new List<(int Seq, int Page, int Offset)>();
 
         for (var index = 0; index < selected.Count; index++)
         {
-            var outcome = EpubTextExtractor.Extract(selected[index], options.Limits, CancellationToken.None);
+            var path = selected[index];
+            var outcome = ExtractFile(path, options.Limits, CancellationToken.None);
             outcomes.Add(outcome);
 
             if (outcome is { Status: ExtractionStatus.Processed, Content: not null })
             {
-                processed.Add(outcome.Content);
+                var content = outcome.Content;
+                var seq = documents.Count + 1;
+                var textPath = Path.Combine(corpusDirectory, $"{seq:D5}.txt");
+                File.WriteAllText(textPath, content.Text, new UTF8Encoding(false));
+
+                documents.Add(new ExtractedDocument(
+                    seq,
+                    content.SourcePath,
+                    content.Format,
+                    content.Title,
+                    content.Language,
+                    textPath,
+                    content.OriginalBytes,
+                    content.TextBytes,
+                    content.Sections,
+                    content.AuxiliarySections,
+                    content.SkippedSections,
+                    content.AuxiliaryTextBytes,
+                    content.PageCount,
+                    content.PageTextOffsets,
+                    content.Warnings,
+                    content.ExtractionTime));
+
+                for (var page = 0; page < content.PageTextOffsets.Count; page++)
+                {
+                    if (content.PageTextOffsets[page] >= 0)
+                    {
+                        pageRows.Add((seq, page + 1, content.PageTextOffsets[page]));
+                    }
+                }
             }
 
             if ((index + 1) % 10 == 0 || index + 1 == selected.Count)
@@ -69,98 +134,159 @@ public static class ContentBenchmark
 
         extractionWatch.Stop();
 
-        var selectedBytes = selected.Sum(path => new FileInfo(path).Length);
-        var processedBytes = processed.Sum(document => document.OriginalBytes);
-        var textBytes = processed.Sum(document => document.TextBytes);
-        var failed = outcomes.Count(outcome => outcome.Status == ExtractionStatus.Failed);
-        var limited = outcomes.Count(outcome => outcome.Status == ExtractionStatus.Limited);
-        var skippedSpineItems = outcomes.Sum(outcome => outcome.SkippedSpineItems);
-        var extractionTime = ExtractionTime(outcomes);
+        var summary = Summarize(selected, outcomes, documents, extractionWatch.Elapsed);
+        WriteDocuments(runDirectory, outcomes, documents);
+        WritePages(runDirectory, pageRows);
 
         Console.WriteLine();
         Console.WriteLine(
-            $"Seleccionados: {selected.Count:N0} · procesados: {processed.Count:N0} · " +
-            $"fallidos: {failed:N0} · limitados: {limited:N0} · ítems de spine omitidos: {skippedSpineItems:N0}");
+            $"Procesados: {summary.Processed:N0} · sin texto: {summary.NoText:N0} · " +
+            $"limitados: {summary.Limited:N0} · cifrados: {summary.Encrypted:N0} · " +
+            $"fallidos: {summary.Failed:N0}");
         Console.WriteLine(
-            $"EPUB originales: {FormatBytes(selectedBytes)} · procesados: {FormatBytes(processedBytes)} · " +
-            $"texto UTF-8: {FormatBytes(textBytes)} · extracción: {extractionTime.TotalSeconds:N1} s");
+            $"Originales: {ContentCompression.FormatBytes(summary.SelectedBytes)} · " +
+            $"procesados: {ContentCompression.FormatBytes(summary.ProcessedBytes)} · " +
+            $"texto UTF-8: {ContentCompression.FormatBytes(summary.TextBytes)}");
+        Console.WriteLine(
+            $"Extracción: {summary.WallTime.TotalSeconds:N2} s de pared · " +
+            $"{summary.SumTime.TotalSeconds:N2} s sumados por archivo");
 
-        WriteDocuments(runDirectory, outcomes);
-
-        if (processed.Count == 0)
+        if (documents.Count == 0)
         {
-            Console.Error.WriteLine("Ningún EPUB produjo texto; no se construyen bases.");
+            Console.Error.WriteLine("Ningún archivo produjo texto; no se construyen bases.");
+            WriteSummary(
+                runDirectory,
+                options,
+                summary,
+                Array.Empty<BaseMeasurement>(),
+                Array.Empty<CompressionVariant>(),
+                Array.Empty<BlockLocatorMeasurement>(),
+                null,
+                runMonitor.Stop(),
+                new List<string> { "No hubo documentos procesados." });
             return 1;
         }
 
+        var plan = CorpusPlanner.Plan(documents);
         var databases = new List<(ContentBaseKind Kind, string DatabasePath)>();
         var measurements = new List<BaseMeasurement>();
+        var issues = new List<string>();
 
         foreach (var kind in Enum.GetValues<ContentBaseKind>())
         {
-            var databasePath = Path.Combine(runDirectory, $"{kind}.db");
+            var directory = Path.Combine(runDirectory, "bases", kind.ToString());
+            Directory.CreateDirectory(directory);
+            var databasePath = Path.Combine(directory, $"{kind}.db");
 
             try
             {
-                var measurement = await ContentDatabaseBuilder.BuildAsync(
+                var measurement = ContentDatabaseBuilder.Build(
                     kind,
-                    processed,
+                    documents,
                     databasePath,
                     CancellationToken.None);
-
                 measurements.Add(measurement);
                 databases.Add((kind, databasePath));
                 Console.WriteLine(
-                    $"{kind}: {FormatBytes(measurement.NormalBytes)} normal · " +
-                    $"{FormatBytes(measurement.CompactedBytes)} compacta · " +
-                    $"construcción {measurement.BuildTime.TotalSeconds:N1} s");
+                    $"{kind}: {ContentCompression.FormatBytes(measurement.Compacted.DatabaseBytes)} " +
+                    $"compacta · construcción {measurement.BuildTime.TotalSeconds:N2} s");
             }
-            catch (Exception exception) when (exception is SqliteException or InvalidOperationException)
+            catch (Exception exception) when (exception is SqliteException or InvalidOperationException
+                or IOException)
             {
+                issues.Add($"{kind}: no se pudo construir: {exception.Message}");
                 Console.Error.WriteLine($"{kind}: no se pudo construir: {exception.Message}");
             }
         }
 
         if (databases.Count == 0)
         {
-            Console.Error.WriteLine("No se pudo construir ninguna base.");
+            WriteSummary(runDirectory, options, summary, measurements,
+                Array.Empty<CompressionVariant>(), Array.Empty<BlockLocatorMeasurement>(), null,
+                runMonitor.Stop(), issues);
             return 1;
         }
 
+        var compression = MeasureCompression(documents, options.BlockSizes);
+        var blockLocators = MeasureBlockLocator(documents, options.BlockSizes);
         var queryResult = ContentQueryBenchmark.Run(
             databases,
-            processed,
+            plan,
             options.Runs,
             options.Warmup,
+            Path.Combine(runDirectory, "checks"),
+            options.SkipConcurrency,
             CancellationToken.None);
 
         WriteBases(runDirectory, measurements);
+        WriteCompression(runDirectory, compression);
+        WriteBlockLocators(runDirectory, blockLocators);
         WriteQueries(runDirectory, queryResult);
-        WriteSummary(runDirectory, options, selected.Count, processed, failed, limited, skippedSpineItems,
-            selectedBytes, processedBytes, textBytes, extractionWatch.Elapsed, extractionTime, measurements, queryResult);
+        WriteResources(runDirectory, measurements, queryResult, runMonitor);
+        var finalUsage = runMonitor.Stop();
+        WriteSummary(
+            runDirectory,
+            options,
+            summary,
+            measurements,
+            compression,
+            blockLocators,
+            queryResult,
+            finalUsage,
+            issues);
 
-        PrintBaseTable(measurements);
-        PrintQueryTable(queryResult);
-        PrintSnippets(queryResult);
-        Console.WriteLine($"Mutación D: {(queryResult.Mutation.Passed ? "OK" : "FALLÓ")} · {queryResult.Mutation.Message}");
-
-        if (queryResult.Issues.Count > 0)
-        {
-            Console.WriteLine($"Verificación: {queryResult.Issues.Count} discrepancia(s) entre FTS y el texto extraído.");
-        }
+        PrintBases(measurements);
+        PrintCompression(compression);
+        PrintBlockLocators(blockLocators);
+        PrintQueries(queryResult);
+        PrintChecks(queryResult);
+        PrintRecommendation(measurements, queryResult);
 
         Console.WriteLine();
         Console.WriteLine($"Resultados detallados: {runDirectory}");
-        Console.WriteLine("No se modificaron los EPUB de entrada.");
+        Console.WriteLine("No se modificaron los archivos de entrada.");
+        Console.WriteLine("El corpus extraído se elimina; sólo quedan reportes y bases.");
 
-        if (!options.Keep)
-        {
-            TryDelete(runDirectory);
-            Console.WriteLine("La carpeta de resultados se eliminó (usá --keep para conservarla).");
-        }
-
-        return 0;
+        return queryResult.Issues.Count == 0 ? 0 : 3;
     }
+
+    private static ExtractionOutcome ExtractFile(
+        string path,
+        ContentBenchLimits limits,
+        CancellationToken cancellationToken)
+    {
+        var extension = Path.GetExtension(path);
+
+        return extension.Equals(".epub", StringComparison.OrdinalIgnoreCase)
+            ? EpubTextExtractor.Extract(path, limits, cancellationToken)
+            : PdfTextExtractor.Extract(path, limits, cancellationToken);
+    }
+
+    private static ExtractionSummary Summarize(
+        IReadOnlyList<string> selected,
+        IReadOnlyList<ExtractionOutcome> outcomes,
+        IReadOnlyList<ExtractedDocument> documents,
+        TimeSpan wallTime)
+    {
+        return new ExtractionSummary(
+            selected.Count,
+            Count(outcomes, ExtractionStatus.Processed),
+            Count(outcomes, ExtractionStatus.NoText),
+            Count(outcomes, ExtractionStatus.Limited),
+            Count(outcomes, ExtractionStatus.Encrypted),
+            Count(outcomes, ExtractionStatus.Failed),
+            selected.Sum(path => new FileInfo(path).Length),
+            outcomes.Where(outcome => outcome.Status == ExtractionStatus.Processed)
+                .Sum(outcome => outcome.OriginalBytes),
+            documents.Sum(document => document.TextBytes),
+            documents.Sum(document => document.AuxiliaryTextBytes),
+            outcomes.Sum(outcome => outcome.SkippedSections),
+            wallTime,
+            TimeSpan.FromTicks(outcomes.Sum(outcome => outcome.Elapsed.Ticks)));
+    }
+
+    private static int Count(IReadOnlyList<ExtractionOutcome> outcomes, ExtractionStatus status) =>
+        outcomes.Count(outcome => outcome.Status == status);
 
     private static List<string> SelectSample(IReadOnlyList<string> paths, int sampleSize, int seed)
     {
@@ -184,65 +310,460 @@ public static class ContentBenchmark
             .ToList();
     }
 
-    private static TimeSpan ExtractionTime(IReadOnlyList<ExtractionOutcome> outcomes) =>
-        TimeSpan.FromTicks(outcomes.Sum(outcome => outcome.Elapsed.Ticks));
+    private static bool IsSupported(string path)
+    {
+        var extension = Path.GetExtension(path);
+        return extension.Equals(".epub", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".pdf", StringComparison.OrdinalIgnoreCase);
+    }
 
-    private static void WriteDocuments(string runDirectory, IReadOnlyList<ExtractionOutcome> outcomes)
+    private static List<CompressionVariant> MeasureCompression(
+        IReadOnlyList<ExtractedDocument> documents,
+        IReadOnlyList<int> blockSizes)
+    {
+        var variants = new List<CompressionVariant>
+        {
+            new("zlib", "SmallestSize", "documento", 0, 0, 0, TimeSpan.Zero, TimeSpan.Zero, 0, 0),
+            new("brotli", "q5", "documento", 0, 0, 0, TimeSpan.Zero, TimeSpan.Zero, 0, 0),
+            new("brotli", "q9", "documento", 0, 0, 0, TimeSpan.Zero, TimeSpan.Zero, 0, 0)
+        };
+
+        foreach (var block in blockSizes)
+        {
+            variants.Add(new("zlib", "SmallestSize", "bloques", block, 0, 0, TimeSpan.Zero, TimeSpan.Zero, 0, 0));
+            variants.Add(new("brotli", "q5", "bloques", block, 0, 0, TimeSpan.Zero, TimeSpan.Zero, 0, 0));
+        }
+
+        var results = new List<CompressionVariant>(variants.Count);
+
+        foreach (var variant in variants)
+        {
+            Console.WriteLine(
+                $"Compresión {variant.Algorithm} {variant.Level} " +
+                $"{(variant.Unit == "documento" ? "documento" : $"{variant.UnitBytes / 1024} KiB")}…");
+
+            using var monitor = new ResourceMonitor();
+            long originalBytes = 0;
+            long compressedBytes = 0;
+            var units = 0;
+            var compressTicks = 0L;
+
+            foreach (var document in documents)
+            {
+                var bytes = File.ReadAllBytes(document.TextPath);
+                originalBytes += bytes.Length;
+
+                if (variant.Unit == "documento")
+                {
+                    var watch = Stopwatch.StartNew();
+                    var compressed = CompressVariant(variant, bytes);
+                    watch.Stop();
+                    compressTicks += watch.ElapsedTicks;
+                    compressedBytes += compressed.Sum(item => item.Length);
+                    units++;
+                }
+                else
+                {
+                    var blocks = ContentCompression.SplitBlocks(bytes, variant.UnitBytes);
+                    ContentCompression.VerifyBlocks(bytes, blocks);
+
+                    foreach (var block in blocks)
+                    {
+                        var watch = Stopwatch.StartNew();
+                        var compressed = CompressVariant(variant, block);
+                        watch.Stop();
+                        compressTicks += watch.ElapsedTicks;
+                        compressedBytes += compressed.Sum(item => item.Length);
+                        units++;
+                    }
+                }
+            }
+
+            var decompressTicks = 0L;
+
+            foreach (var document in documents)
+            {
+                var bytes = File.ReadAllBytes(document.TextPath);
+
+                if (variant.Unit == "documento")
+                {
+                    var compressed = CompressVariant(variant, bytes);
+                    var watch = Stopwatch.StartNew();
+                    var restored = DecompressVariant(variant, compressed);
+                    watch.Stop();
+                    decompressTicks += watch.ElapsedTicks;
+                    VerifyRoundTrip(bytes, restored);
+                }
+                else
+                {
+                    var blocks = ContentCompression.SplitBlocks(bytes, variant.UnitBytes);
+
+                    foreach (var block in blocks)
+                    {
+                        var compressed = CompressVariant(variant, block);
+                        var watch = Stopwatch.StartNew();
+                        var restored = DecompressVariant(variant, compressed);
+                        watch.Stop();
+                        decompressTicks += watch.ElapsedTicks;
+                        VerifyRoundTrip(block, restored);
+                    }
+                }
+            }
+
+            var usage = monitor.Stop();
+            results.Add(variant with
+            {
+                OriginalBytes = originalBytes,
+                CompressedBytes = compressedBytes,
+                CompressTime = TimeSpan.FromTicks(compressTicks),
+                DecompressTime = TimeSpan.FromTicks(decompressTicks),
+                PeakWorkingSetBytes = usage.PeakWorkingSetBytes,
+                Units = units
+            });
+        }
+
+        return results;
+    }
+
+    private static List<BlockLocatorMeasurement> MeasureBlockLocator(
+        IReadOnlyList<ExtractedDocument> documents,
+        IReadOnlyList<int> blockSizes)
+    {
+        var largest = documents.OrderByDescending(document => document.TextBytes).First();
+        var text = File.ReadAllText(largest.TextPath);
+        var bytes = Encoding.UTF8.GetBytes(text);
+        var tokens = ContentText.Tokenize(text)
+            .Where(token => !token.IsBoundary && token.Folded.Length >= 4)
+            .ToArray();
+
+        if (tokens.Length == 0)
+        {
+            return new List<BlockLocatorMeasurement>();
+        }
+
+        var targets = new List<(string Label, string Term)>
+        {
+            ("primer término", tokens[0].Folded)
+        };
+
+        if (tokens.Length > 1)
+        {
+            targets.Add(("último término", tokens[^1].Folded));
+        }
+
+        var results = new List<BlockLocatorMeasurement>();
+
+        foreach (var blockSize in blockSizes)
+        {
+            var blocks = ContentCompression.SplitBlocks(bytes, blockSize);
+            ContentCompression.VerifyBlocks(bytes, blocks);
+            var compressed = blocks
+                .Select(block => ContentCompression.CompressZlib(block))
+                .ToArray();
+
+            foreach (var (label, term) in targets)
+            {
+                var locate = new List<double>();
+                var all = new List<double>();
+                var blocksRead = 0;
+                var bytesRead = 0L;
+                var found = false;
+
+                for (var run = 0; run < 3; run++)
+                {
+                    var watch = Stopwatch.StartNew();
+                    found = false;
+
+                    for (var index = 0; index < blocks.Count; index++)
+                    {
+                        var blockText = ContentCompression.Decompress(compressed[index]);
+                        blocksRead = index + 1;
+                        bytesRead += blocks[index].Length;
+
+                        if (ContentText.Tokenize(blockText)
+                            .Any(token => !token.IsBoundary
+                                && token.Folded.Equals(term, StringComparison.Ordinal)))
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+
+                    watch.Stop();
+                    locate.Add(watch.Elapsed.TotalMilliseconds);
+
+                    var allWatch = Stopwatch.StartNew();
+
+                    foreach (var block in compressed)
+                    {
+                        _ = ContentText.Tokenize(ContentCompression.Decompress(block));
+                    }
+
+                    allWatch.Stop();
+                    all.Add(allWatch.Elapsed.TotalMilliseconds);
+                }
+
+                var (locateP50, locateP95) = Percentiles(locate);
+                var (allP50, allP95) = Percentiles(all);                results.Add(new BlockLocatorMeasurement(
+                    blockSize,
+                    label,
+                    blocks.Count,
+                    blocksRead,
+                    bytesRead / Math.Max(1, 3),
+                    locateP50,
+                    locateP95,
+                    allP50,
+                    allP95,
+                    found));
+            }
+        }
+
+        return results;
+    }
+
+    private static void WriteBlockLocators(
+        string runDirectory,
+        IReadOnlyList<BlockLocatorMeasurement> measurements)
     {
         var builder = new StringBuilder();
-        builder.AppendLine("ruta,estado,bytes_originales,bytes_texto,spine_procesados,spine_omitidos,ms,mensaje");
+        builder.AppendLine(
+            "bloque_bytes,objetivo,bloques,bloques_leidos,bytes_leidos," +
+            "localizar_p50_ms,localizar_p95_ms,descomprimir_todo_p50_ms," +
+            "descomprimir_todo_p95_ms,encontrado");
 
-        for (var index = 0; index < outcomes.Count; index++)
+        foreach (var item in measurements)
         {
-            var outcome = outcomes[index];
-            var content = outcome.Content;
+            builder.AppendLine(string.Join(',',
+                item.BlockBytes,
+                Escape(item.Target),
+                item.Blocks,
+                item.BlocksRead,
+                item.BytesRead,
+                item.LocateP50Ms.ToString("F2", CultureInfo.InvariantCulture),
+                item.LocateP95Ms.ToString("F2", CultureInfo.InvariantCulture),
+                item.AllP50Ms.ToString("F2", CultureInfo.InvariantCulture),
+                item.AllP95Ms.ToString("F2", CultureInfo.InvariantCulture),
+                item.Found));
+        }
+
+        File.WriteAllText(Path.Combine(runDirectory, "blocks.csv"), builder.ToString(), Encoding.UTF8);
+    }
+
+    private static void PrintBlockLocators(IReadOnlyList<BlockLocatorMeasurement> measurements)
+    {
+        if (measurements.Count == 0)
+        {
+            return;
+        }
+
+        Console.WriteLine();
+        Console.WriteLine(
+            "Localización en bloques comprimidos (sin índice por bloque, búsqueda secuencial):");
+        Console.WriteLine("Bloque  Objetivo          Bloques  Leídos  Bytes leídos  Localizar  Descomprimir todo");
+
+        foreach (var item in measurements)
+        {
+            Console.WriteLine(
+                $"{item.BlockBytes / 1024,5} KiB  {item.Target,-16} {item.Blocks,7} " +
+                $"{item.BlocksRead,7} {ContentCompression.FormatBytes(item.BytesRead),13} " +
+                $"{item.LocateP50Ms,8:N2}ms {item.AllP50Ms,17:N2}ms");
+        }
+    }
+
+    private static List<byte[]> CompressVariant(CompressionVariant variant, byte[] bytes) =>
+        variant.Algorithm == "zlib"
+            ? new List<byte[]> { ContentCompression.CompressZlib(bytes, CompressionLevel.SmallestSize) }
+            : new List<byte[]>
+            {
+                ContentCompression.CompressBrotli(
+                    bytes,
+                    int.Parse(variant.Level[1..], CultureInfo.InvariantCulture))
+            };
+
+    private static byte[] DecompressVariant(CompressionVariant variant, IReadOnlyList<byte[]> compressed) =>
+        variant.Algorithm == "zlib"
+            ? ContentCompression.DecompressZlib(compressed[0])
+            : ContentCompression.DecompressBrotli(compressed[0]);
+
+    private static void VerifyRoundTrip(byte[] original, byte[] restored)
+    {
+        if (!original.AsSpan().SequenceEqual(restored))
+        {
+            throw new InvalidOperationException("La compresión no preservó el texto.");
+        }
+    }
+
+    private static void WriteDocuments(
+        string runDirectory,
+        IReadOnlyList<ExtractionOutcome> outcomes,
+        IReadOnlyList<ExtractedDocument> documents)
+    {
+        var builder = new StringBuilder();
+        builder.AppendLine(
+            "ruta,formato,estado,bytes_originales,bytes_texto,secciones,auxiliares," +
+            "omitidas,paginas,ms,mensaje");
+
+        foreach (var outcome in outcomes)
+        {
             builder.AppendLine(string.Join(',',
                 Escape(outcome.SourcePath),
+                outcome.Format,
                 outcome.Status,
                 outcome.OriginalBytes,
-                content?.TextBytes ?? 0,
-                content?.SpineItems ?? 0,
-                outcome.SkippedSpineItems,
+                outcome.Content?.TextBytes ?? 0,
+                outcome.Content?.Sections ?? 0,
+                outcome.Content?.AuxiliarySections ?? 0,
+                outcome.SkippedSections,
+                outcome.Content?.PageCount ?? 0,
                 outcome.Elapsed.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture),
                 Escape(outcome.Message)));
         }
 
         File.WriteAllText(Path.Combine(runDirectory, "documents.csv"), builder.ToString(), Encoding.UTF8);
+
+        var sizes = documents
+            .GroupBy(document => document.Format)
+            .Select(group => new
+            {
+                Format = group.Key,
+                Count = group.Count(),
+                Min = group.Min(item => item.OriginalBytes),
+                P50 = Percentile(group.Select(item => item.OriginalBytes).ToList(), 0.50),
+                P95 = Percentile(group.Select(item => item.OriginalBytes).ToList(), 0.95),
+                Max = group.Max(item => item.OriginalBytes)
+            });
+
+        var distribution = new StringBuilder();
+        distribution.AppendLine("formato,archivos,bytes_min,bytes_p50,bytes_p95,bytes_max");
+
+        foreach (var item in sizes)
+        {
+            distribution.AppendLine(string.Join(',',
+                item.Format, item.Count, item.Min, item.P50, item.P95, item.Max));
+        }
+
+        File.WriteAllText(
+            Path.Combine(runDirectory, "sizes.csv"),
+            distribution.ToString(),
+            Encoding.UTF8);
+    }
+
+    private static void WritePages(string runDirectory, IReadOnlyList<(int Seq, int Page, int Offset)> rows)
+    {
+        var builder = new StringBuilder();
+        builder.AppendLine("seq,pagina,offset_utf16");
+
+        foreach (var (seq, page, offset) in rows)
+        {
+            builder.AppendLine($"{seq},{page},{offset}");
+        }
+
+        File.WriteAllText(Path.Combine(runDirectory, "pages.csv"), builder.ToString(), Encoding.UTF8);
     }
 
     private static void WriteBases(string runDirectory, IReadOnlyList<BaseMeasurement> measurements)
     {
         var builder = new StringBuilder();
         builder.AppendLine(
-            "base,normal_bytes,optimizada_bytes,compacta_bytes,contenido_bytes,fts_bytes,resto_bytes," +
-            "wal_bytes,shm_bytes,paginas_bytes,construccion_ms,compresion_ms,optimizacion_ms,vacuum_ms");
+            "base,db,documentos,texto_bytes,comprimido_bytes," +
+            "normal_bytes,normal_contenido_bytes,normal_fts_bytes,normal_libre_bytes,normal_otro_bytes," +
+            "normal_wal_bytes,normal_shm_bytes,normal_journal_bytes,normal_paginas_bytes," +
+            "optimizada_bytes,optimizada_contenido_bytes,optimizada_fts_bytes,optimizada_libre_bytes," +
+            "optimizada_otro_bytes,optimizada_wal_bytes,optimizada_shm_bytes,optimizada_journal_bytes," +
+            "compacta_bytes,compacta_contenido_bytes,compacta_fts_bytes,compacta_libre_bytes," +
+            "compacta_otro_bytes,compacta_wal_bytes,compacta_shm_bytes,compacta_journal_bytes," +
+            "atribucion_paginas_exacta," +
+            "pico_directorio_bytes,construccion_ms,compresion_ms,optimizacion_ms,vacuum_ms," +
+            "pico_ws_construccion_bytes,pico_privada_construccion_bytes,cpu_construccion_ms," +
+            "pico_ws_total_bytes,pico_privada_total_bytes,cpu_total_ms");
 
-        foreach (var measurement in measurements)
+        foreach (var item in measurements)
         {
             builder.AppendLine(string.Join(',',
-                measurement.Kind,
-                measurement.NormalBytes,
-                measurement.OptimizedBytes,
-                measurement.CompactedBytes,
-                measurement.ContentBytes,
-                measurement.FtsBytes,
-                measurement.OtherBytes,
-                measurement.WalBytes,
-                measurement.ShmBytes,
-                measurement.PageBytes,
-                measurement.BuildTime.TotalMilliseconds.ToString("F0", CultureInfo.InvariantCulture),
-                measurement.CompressionTime.TotalMilliseconds.ToString("F0", CultureInfo.InvariantCulture),
-                measurement.OptimizeTime.TotalMilliseconds.ToString("F0", CultureInfo.InvariantCulture),
-                measurement.VacuumTime.TotalMilliseconds.ToString("F0", CultureInfo.InvariantCulture)));
+                item.Kind,
+                Escape(Path.GetFileName(item.DatabasePath)),
+                item.DocumentCount,
+                item.TextBytes,
+                item.CompressedBytes,
+                item.Normal.DatabaseBytes,
+                item.Normal.ContentBytes,
+                item.Normal.FtsBytes,
+                item.Normal.FreeBytes,
+                item.Normal.OtherBytes,
+                item.Normal.WalBytes,
+                item.Normal.ShmBytes,
+                item.Normal.JournalBytes,
+                item.Normal.PageBytes,
+                item.Optimized.DatabaseBytes,
+                item.Optimized.ContentBytes,
+                item.Optimized.FtsBytes,
+                item.Optimized.FreeBytes,
+                item.Optimized.OtherBytes,
+                item.Optimized.WalBytes,
+                item.Optimized.ShmBytes,
+                item.Optimized.JournalBytes,
+                item.Compacted.DatabaseBytes,
+                item.Compacted.ContentBytes,
+                item.Compacted.FtsBytes,
+                item.Compacted.FreeBytes,
+                item.Compacted.OtherBytes,
+                item.Compacted.WalBytes,
+                item.Compacted.ShmBytes,
+                item.Compacted.JournalBytes,
+                item.Compacted.PageAccurate,
+                item.MaxObservedRunDirectoryBytes,
+                item.BuildTime.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture),
+                item.CompressionTime.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture),
+                item.OptimizeTime.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture),
+                item.VacuumTime.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture),
+                item.BuildResources.PeakWorkingSetBytes,
+                item.BuildResources.PeakPrivateBytes,
+                item.BuildResources.CpuTime.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture),
+                item.TotalResources.PeakWorkingSetBytes,
+                item.TotalResources.PeakPrivateBytes,
+                item.TotalResources.CpuTime.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture)));
         }
 
         File.WriteAllText(Path.Combine(runDirectory, "bases.csv"), builder.ToString(), Encoding.UTF8);
     }
 
+    private static void WriteCompression(
+        string runDirectory,
+        IReadOnlyList<CompressionVariant> variants)
+    {
+        var builder = new StringBuilder();
+        builder.AppendLine(
+            "algoritmo,nivel,unidad,unidad_bytes,unidades,original_bytes,comprimido_bytes," +
+            "compresion_ms,descompresion_ms,pico_ws_bytes");
+
+        foreach (var item in variants)
+        {
+            builder.AppendLine(string.Join(',',
+                item.Algorithm,
+                item.Level,
+                item.Unit,
+                item.UnitBytes,
+                item.Units,
+                item.OriginalBytes,
+                item.CompressedBytes,
+                item.CompressTime.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture),
+                item.DecompressTime.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture),
+                item.PeakWorkingSetBytes));
+        }
+
+        File.WriteAllText(Path.Combine(runDirectory, "compression.csv"), builder.ToString(), Encoding.UTF8);
+    }
+
     private static void WriteQueries(string runDirectory, QueryBenchmarkResult result)
     {
         var builder = new StringBuilder();
-        builder.AppendLine("base,consulta,query,coincidencias,esperadas,verificada,p50_ms,p95_ms,repeticiones");
+        builder.AppendLine(
+            "base,consulta,query,coincidencias,esperadas,conjunto_verificado," +
+            "pagina_p50_ms,pagina_p95_ms,fragmento_p50_ms,fragmento_p95_ms," +
+            "lectura_p50_ms,lectura_p95_ms,descompresion_p50_ms,descompresion_p95_ms," +
+            "seleccion_p50_ms,seleccion_p95_ms,conexion_nueva_p50_ms,conexion_nueva_p95_ms," +
+            "documentos_fragmento,fragmentos_verificados,inflate_por_corrida,nota," +
+            "repeticiones,calentamiento");
 
         foreach (var query in result.Queries)
         {
@@ -252,183 +773,484 @@ public static class ContentBenchmark
                 Escape(query.Query),
                 query.Matches,
                 query.Expected,
-                query.Verified,
-                query.P50Ms.ToString("F2", CultureInfo.InvariantCulture),
-                query.P95Ms.ToString("F2", CultureInfo.InvariantCulture),
-                query.Runs));
+                query.SetVerified,
+                FormatNullable(query.PageP50Ms),
+                FormatNullable(query.PageP95Ms),
+                FormatNullable(query.FragmentP50Ms),
+                FormatNullable(query.FragmentP95Ms),
+                FormatNullable(query.ReadP50Ms),
+                FormatNullable(query.ReadP95Ms),
+                FormatNullable(query.DecompressP50Ms),
+                FormatNullable(query.DecompressP95Ms),
+                FormatNullable(query.SelectP50Ms),
+                FormatNullable(query.SelectP95Ms),
+                FormatNullable(query.FreshConnectionP50Ms),
+                FormatNullable(query.FreshConnectionP95Ms),
+                query.FragmentDocuments,
+                query.FragmentsVerified,
+                query.InflateCallsPerRun,
+                Escape(query.Note),
+                result.Runs,
+                result.Warmup));
         }
 
         File.WriteAllText(Path.Combine(runDirectory, "queries.csv"), builder.ToString(), Encoding.UTF8);
 
         var snippets = new StringBuilder();
-        snippets.AppendLine("consulta,documentos,verificados,p50_ms,p95_ms,advertencia");
+        snippets.AppendLine("base,consulta,documentos,verificados,fallos");
 
-        foreach (var snippet in result.Snippets)
+        foreach (var item in result.Snippets)
         {
             snippets.AppendLine(string.Join(',',
-                Escape(snippet.QueryLabel),
-                snippet.Documents,
-                snippet.Verified,
-                snippet.P50Ms.ToString("F2", CultureInfo.InvariantCulture),
-                snippet.P95Ms.ToString("F2", CultureInfo.InvariantCulture),
-                Escape(snippet.Warning)));
+                item.Base,
+                Escape(item.Label),
+                item.Documents,
+                item.Verified,
+                Escape(string.Join(" | ", item.Failures))));
         }
 
         File.WriteAllText(Path.Combine(runDirectory, "snippets.csv"), snippets.ToString(), Encoding.UTF8);
+
+        var checks = new StringBuilder();
+        checks.AppendLine("control,resultado,mensaje");
+        checks.AppendLine($"mutacion,{(result.Mutation.Passed ? "ok" : "fallo")},{Escape(result.Mutation.Message)}");
+        checks.AppendLine($"reconstruccion,{(result.Rebuild.Passed ? "ok" : "fallo")},{Escape(result.Rebuild.Message)}");
+        checks.AppendLine($"highlight_nativo,{(result.Native.Passed ? "ok" : "fallo")},{Escape(result.Native.Message)}");
+
+        if (result.Concurrency is not null)
+        {
+            var concurrency = result.Concurrency;
+            checks.AppendLine(
+                $"concurrencia,{(concurrency.SearchesCompleted && concurrency.StaleResults == 0 ? "ok" : "fallo")}," +
+                Escape(
+                    $"búsquedas={concurrency.Searches}; obsoletos={concurrency.StaleResults}; " +
+                    $"lote={concurrency.BatchDocuments}; cancelado={concurrency.Cancelled}; " +
+                    $"hijo_terminado={concurrency.ChildKilled}; integridad={concurrency.IntegrityOk}; " +
+                    $"fts={concurrency.FtsIntegrityOk}; reconstrucción={concurrency.RebuildOk}; " +
+                    concurrency.Message));
+        }
+
+        File.WriteAllText(Path.Combine(runDirectory, "checks.csv"), checks.ToString(), Encoding.UTF8);
+    }
+
+    private static void WriteResources(
+        string runDirectory,
+        IReadOnlyList<BaseMeasurement> measurements,
+        QueryBenchmarkResult result,
+        ResourceMonitor runMonitor)
+    {
+        var builder = new StringBuilder();
+        builder.AppendLine(
+            "fase,pico_ws_bytes,pico_privada_bytes,ws_actual_bytes,pico_directorio_bytes,cpu_ms,duracion_ms,muestras");
+
+        foreach (var item in measurements)
+        {
+            builder.AppendLine(string.Join(',',
+                $"construccion:{item.Kind}",
+                item.BuildResources.PeakWorkingSetBytes,
+                item.BuildResources.PeakPrivateBytes,
+                item.BuildResources.CurrentWorkingSetBytes,
+                item.BuildResources.PeakDirectoryBytes,
+                item.BuildResources.CpuTime.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture),
+                item.BuildResources.Duration.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture),
+                item.BuildResources.Samples));
+            builder.AppendLine(string.Join(',',
+                $"mantenimiento:{item.Kind}",
+                item.TotalResources.PeakWorkingSetBytes,
+                item.TotalResources.PeakPrivateBytes,
+                item.TotalResources.CurrentWorkingSetBytes,
+                item.TotalResources.PeakDirectoryBytes,
+                item.TotalResources.CpuTime.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture),
+                item.TotalResources.Duration.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture),
+                item.TotalResources.Samples));
+        }
+
+        foreach (var item in result.Resources)
+        {
+            builder.AppendLine(string.Join(',',
+                $"consultas:{item.Base}",
+                item.Usage.PeakWorkingSetBytes,
+                item.Usage.PeakPrivateBytes,
+                item.Usage.CurrentWorkingSetBytes,
+                item.Usage.PeakDirectoryBytes,
+                item.Usage.CpuTime.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture),
+                item.Usage.Duration.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture),
+                item.Usage.Samples));
+        }
+
+        var total = runMonitor.Stop();
+        builder.AppendLine(string.Join(',',
+            "corrida",
+            total.PeakWorkingSetBytes,
+            total.PeakPrivateBytes,
+            total.CurrentWorkingSetBytes,
+            total.PeakDirectoryBytes,
+            total.CpuTime.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture),
+            total.Duration.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture),
+            total.Samples));
+
+        File.WriteAllText(Path.Combine(runDirectory, "resources.csv"), builder.ToString(), Encoding.UTF8);
     }
 
     private static void WriteSummary(
         string runDirectory,
         ContentBenchOptions options,
-        int selected,
-        IReadOnlyList<ExtractedContent> processed,
-        int failed,
-        int limited,
-        int skippedSpineItems,
-        long selectedBytes,
-        long processedBytes,
-        long textBytes,
-        TimeSpan extractionWall,
-        TimeSpan extractionTime,
+        ExtractionSummary summary,
         IReadOnlyList<BaseMeasurement> measurements,
-        QueryBenchmarkResult queryResult)
+        IReadOnlyList<CompressionVariant> compression,
+        IReadOnlyList<BlockLocatorMeasurement> blockLocators,
+        QueryBenchmarkResult? queries,
+        ResourceUsage totalUsage,
+        IReadOnlyList<string> issues)
     {
         var builder = new StringBuilder();
         builder.AppendLine("# Itarsh · banco de contenido");
         builder.AppendLine();
         builder.AppendLine($"Entrada: {options.InputPath}");
-        builder.AppendLine($"Semilla: {options.Seed} · muestra: {options.SampleSize} · seleccionados: {selected}");
-        builder.AppendLine($"Procesados: {processed.Count} · fallidos: {failed} · limitados: {limited}");
-        builder.AppendLine($"Ítems de spine omitidos: {skippedSpineItems}");
-        builder.AppendLine($"EPUB originales: {FormatBytes(selectedBytes)}");
-        builder.AppendLine($"EPUB procesados: {FormatBytes(processedBytes)}");
-        builder.AppendLine($"Texto UTF-8: {FormatBytes(textBytes)}");
-        builder.AppendLine($"Extracción (suma): {extractionTime.TotalSeconds:N2} s · pared: {extractionWall.TotalSeconds:N2} s");
+        builder.AppendLine($"Semilla: {options.Seed} · muestra: {options.SampleSize} · seleccionados: {summary.Selected}");
+        builder.AppendLine(
+            $"Procesados: {summary.Processed} · sin texto: {summary.NoText} · limitados: {summary.Limited} · " +
+            $"cifrados: {summary.Encrypted} · fallidos: {summary.Failed}");
+        builder.AppendLine(
+            $"Auxiliares: {summary.AuxiliaryTextBytes} bytes · ítems omitidos: {summary.SkippedSections}");
+        builder.AppendLine($"EPUB/PDF originales: {summary.SelectedBytes} bytes");
+        builder.AppendLine($"Procesados: {summary.ProcessedBytes} bytes");
+        builder.AppendLine($"Texto UTF-8: {summary.TextBytes} bytes");
+        builder.AppendLine(
+            $"Extracción: {summary.SumTime.TotalSeconds:N2} s sumados · {summary.WallTime.TotalSeconds:N2} s de pared");
         builder.AppendLine();
         builder.AppendLine("## Bases");
         builder.AppendLine();
-        builder.AppendLine("| Base | Normal | Optimizada | Compacta | Contenido | FTS | Resto | WAL | SHM | Construcción | Compresión | Optimización | Vacuum |");
-        builder.AppendLine("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+        builder.AppendLine(
+            "| Base | Normal | Optimizada | Compacta | Contenido | FTS | Resto | Libre | WAL | SHM | " +
+            "Construcción | Compresión | Optimización | Vacuum |");
+        builder.AppendLine(
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
 
-        foreach (var measurement in measurements)
+        foreach (var item in measurements)
         {
             builder.AppendLine(
-                $"| {measurement.Kind} | {FormatBytes(measurement.NormalBytes)} | {FormatBytes(measurement.OptimizedBytes)} | " +
-                $"{FormatBytes(measurement.CompactedBytes)} | {FormatBytes(measurement.ContentBytes)} | " +
-                $"{FormatBytes(measurement.FtsBytes)} | {FormatBytes(measurement.OtherBytes)} | " +
-                $"{FormatBytes(measurement.WalBytes)} | {FormatBytes(measurement.ShmBytes)} | " +
-                $"{measurement.BuildTime.TotalSeconds:N2} s | {measurement.CompressionTime.TotalSeconds:N2} s | " +
-                $"{measurement.OptimizeTime.TotalSeconds:N2} s | {measurement.VacuumTime.TotalSeconds:N2} s |");
+                $"| {item.Kind} | {Format(item.Normal.DatabaseBytes)} | {Format(item.Optimized.DatabaseBytes)} | " +
+                $"{Format(item.Compacted.DatabaseBytes)} | {Format(item.Compacted.ContentBytes)} | " +
+                $"{Format(item.Compacted.FtsBytes)} | {Format(item.Compacted.OtherBytes)} | " +
+                $"{Format(item.Compacted.FreeBytes)} | {Format(item.Compacted.WalBytes)} | " +
+                $"{Format(item.Compacted.ShmBytes)} | {item.BuildTime.TotalSeconds:N2} s | " +
+                $"{item.CompressionTime.TotalSeconds:N2} s | {item.OptimizeTime.TotalSeconds:N2} s | " +
+                $"{item.VacuumTime.TotalSeconds:N2} s |");
+        }
+
+        builder.AppendLine();
+        builder.AppendLine("## Compresión");
+        builder.AppendLine();
+        builder.AppendLine(
+            "| Algoritmo | Nivel | Unidad | Bytes | Comprimido | Compresión | Descompresión |");
+        builder.AppendLine("| --- | --- | --- | ---: | ---: | ---: | ---: |");
+
+        foreach (var item in compression)
+        {
+            builder.AppendLine(
+                $"| {item.Algorithm} | {item.Level} | {item.Unit} " +
+                $"{(item.UnitBytes > 0 ? item.UnitBytes.ToString(CultureInfo.InvariantCulture) : "·")} | " +
+                $"{Format(item.OriginalBytes)} | {Format(item.CompressedBytes)} | " +
+                $"{item.CompressTime.TotalSeconds:N2} s | {item.DecompressTime.TotalSeconds:N2} s |");
+        }
+
+        builder.AppendLine();
+        builder.AppendLine("## Bloques");
+        builder.AppendLine();
+        builder.AppendLine(
+            "Localización secuencial de un término dentro de bloques comprimidos del documento más " +
+            "grande, sin índice por bloque. «Leídos» es cuántos bloques hubo que descomprimir; " +
+            "un término en el último bloque no ahorra trabajo frente a descomprimir todo.");
+        builder.AppendLine();
+        builder.AppendLine(
+            "| Bloque | Objetivo | Bloques | Leídos | Bytes leídos | Localizar p50 | Todo p50 |");
+        builder.AppendLine("| ---: | --- | ---: | ---: | ---: | ---: | ---: |");
+
+        foreach (var item in blockLocators)
+        {
+            builder.AppendLine(
+                $"| {item.BlockBytes / 1024} KiB | {item.Target} | {item.Blocks} | {item.BlocksRead} | " +
+                $"{item.BytesRead} | {item.LocateP50Ms:N2} ms | {item.AllP50Ms:N2} ms |");
         }
 
         builder.AppendLine();
         builder.AppendLine("## Consultas");
         builder.AppendLine();
-        builder.AppendLine("| Base | Consulta | Coincidencias | Esperadas | Verificada | p50 | p95 |");
-        builder.AppendLine("| --- | --- | ---: | ---: | --- | ---: | ---: |");
+        builder.AppendLine(
+            "| Base | Consulta | Coincidencias | Esperadas | Conjunto | Página p50/p95 | " +
+            "Fragmento p50/p95 | Documentos | Verificados | Inflate/corrida |");
+        builder.AppendLine("| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |");
 
-        foreach (var query in queryResult.Queries)
+        if (queries is not null)
         {
-            builder.AppendLine(
-                $"| {query.Base} | {query.Label} | {query.Matches} | {query.Expected} | " +
-                $"{(query.Verified ? "sí" : "no")} | {query.P50Ms:N2} ms | {query.P95Ms:N2} ms |");
+            foreach (var item in queries.Queries)
+            {
+                builder.AppendLine(
+                    $"| {item.Base} | {item.Label} | {item.Matches} | {item.Expected} | " +
+                    $"{(item.SetVerified ? "ok" : "no")} | {Ms(item.PageP50Ms)}/{Ms(item.PageP95Ms)} | " +
+                    $"{Ms(item.FragmentP50Ms)}/{Ms(item.FragmentP95Ms)} | {item.FragmentDocuments} | " +
+                    $"{item.FragmentsVerified} | {item.InflateCallsPerRun} |");
+            }
         }
 
         builder.AppendLine();
-        builder.AppendLine("## Fragmentos D");
+        builder.AppendLine("## Controles");
         builder.AppendLine();
 
-        foreach (var snippet in queryResult.Snippets)
+        if (queries is not null)
         {
             builder.AppendLine(
-                $"- {snippet.QueryLabel}: {snippet.Verified}/{snippet.Documents} verificados, " +
-                $"p50 {snippet.P50Ms:N2} ms, p95 {snippet.P95Ms:N2} ms. {snippet.Warning}");
+                $"- Mutación: {(queries.Mutation.Passed ? "OK" : "FALLÓ")} · {queries.Mutation.Message}");
+            builder.AppendLine(
+                $"- Reconstrucción: {(queries.Rebuild.Passed ? "OK" : "FALLÓ")} · {queries.Rebuild.Message}");
+            builder.AppendLine(
+                $"- highlight() nativo: {(queries.Native.Passed ? "OK" : "FALLÓ")} · {queries.Native.Message}");
+
+            if (queries.Concurrency is not null)
+            {
+                var concurrency = queries.Concurrency;
+                builder.AppendLine(
+                    $"- Concurrencia: búsquedas={concurrency.Searches}, obsoletos={concurrency.StaleResults}, " +
+                    $"lote={concurrency.BatchDocuments}, cancelado={concurrency.Cancelled}, " +
+                    $"hijo terminado={concurrency.ChildKilled}, integridad={concurrency.IntegrityOk}, " +
+                    $"FTS={concurrency.FtsIntegrityOk}, reconstrucción={concurrency.RebuildOk}. " +
+                    concurrency.Message);
+            }
         }
 
         builder.AppendLine();
-        builder.AppendLine($"Mutación D: {(queryResult.Mutation.Passed ? "OK" : "FALLÓ")} · {queryResult.Mutation.Message}");
+        builder.AppendLine("## Recursos");
         builder.AppendLine();
-        builder.AppendLine("## Notas de interpretación");
+        builder.AppendLine(
+            $"Pico de working set de la corrida: {Format(totalUsage.PeakWorkingSetBytes)} · " +
+            $"memoria privada: {Format(totalUsage.PeakPrivateBytes)} · " +
+            $"pico observado de carpeta: {Format(totalUsage.PeakDirectoryBytes)} · " +
+            $"CPU: {totalUsage.CpuTime.TotalSeconds:N2} s");
         builder.AppendLine();
-        builder.AppendLine("- Un EPUB es una sola fila de `documents`; el texto del spine se concatena con dos saltos de línea. Las frases pueden cruzar capítulos.");
-        builder.AppendLine("- B, C y D usan FTS5 `unicode61 remove_diacritics 2` con `detail=full`; E usa `trigram remove_diacritics 2`. Las consultas de E son de subcadena y no tienen la misma semántica que las de palabra/frase. La fila de frase de E puede no coincidir y se informa como referencia.");
-        builder.AppendLine("- C no conserva texto: sólo sirve como cota mínima de índice, sin fragmentos.");
-        builder.AppendLine("- D comprime el texto con zlib en SQLite y usa un índice FTS5 contentless; los fragmentos se obtienen descomprimiendo sólo los resultados de la página.");
-        builder.AppendLine("- El espacio temporal máximo no se midió de forma fiable.");
+        builder.AppendLine(
+            "En las bases D1/D2 la columna «Contenido» es el BLOB comprimido; en A/B/E es el " +
+            "texto UTF-8. «Otro» incluye páginas de esquema y, si dbstat no está disponible, " +
+            "el resto derivado del tamaño de página. La columna `atribucion_paginas_exacta` " +
+            "indica si la separación por tabla se midió con dbstat.");
+        builder.AppendLine();
+        builder.AppendLine("## Metodología y límites");
+        builder.AppendLine();
+        builder.AppendLine(
+            "- Un EPUB se indexa como un documento; un PDF también. Las secciones del spine se " +
+            "separan con un token de corte para no inventar frases entre secciones. El token se " +
+            "descarta al construir fragmentos.");
+        builder.AppendLine(
+            "- `linear=\"no\"` se incluye como contenido auxiliar; la navegación del manifest queda fuera. " +
+            "Se registran secciones auxiliares y bytes auxiliares.");
+        builder.AppendLine(
+            "- Los nombres internos del ZIP se comparan de forma sensible a mayúsculas y con '/', sin " +
+            "reglas de rutas de Windows.");
+        builder.AppendLine(
+            "- D1 usa FTS5 contentless-delete con `unicode61 remove_diacritics 2`, `detail=full` y " +
+            "`columnsize=1`; el texto comprimido vive en `documents`. D2 usa una vista con una función " +
+            "escalar registrada por conexión; FTS5 external-content lee la vista.");
+        builder.AppendLine(
+            "- Los fragmentos de D1 se construyen descomprimiendo sólo los resultados de la página. " +
+            "Las consultas de D2 usan `snippet()` nativo; una sola ventana puede no cubrir todos los " +
+            "términos de una consulta multi-palabra.");
+        builder.AppendLine(
+            "- Las búsquedas de E son de subcadena (trigram) y no son equivalentes a palabra o frase.");
+        builder.AppendLine(
+            "- Los tiempos de consulta usan páginas de 10 resultados, con " +
+            $"{options.Runs} repeticiones y {options.Warmup} calentamientos. Los tiempos son de una " +
+            "máquina y un corpus concretos. La caché del sistema operativo no se controla: conexión " +
+            "nueva no implica caché fría.");
+        builder.AppendLine(
+            "- El máximo de memoria es un muestreo periódico (50 ms) y el tamaño de carpeta se muestrea " +
+            "durante la corrida; no garantiza el pico absoluto. El corpus extraído se elimina al final.");
+        builder.AppendLine(
+            "- Los informes no incluyen nombres de archivos en el repositorio; este resumen queda en una " +
+            "carpeta local ignorada.");
+
+        if (issues.Count > 0)
+        {
+            builder.AppendLine();
+            builder.AppendLine("## Problemas");
+            builder.AppendLine();
+
+            foreach (var issue in issues)
+            {
+                builder.AppendLine($"- {issue}");
+            }
+        }
 
         File.WriteAllText(Path.Combine(runDirectory, "summary.md"), builder.ToString(), Encoding.UTF8);
     }
 
-    private static void PrintBaseTable(IReadOnlyList<BaseMeasurement> measurements)
+    private static void PrintBases(IReadOnlyList<BaseMeasurement> measurements)
     {
         Console.WriteLine();
-        Console.WriteLine("Base                         Normal   Optim.  Compacta  Contenido     FTS    Resto   Build");
-        Console.WriteLine("-----------------------------------------------------------------------------------------");
+        Console.WriteLine(
+            "Base                         Normal    Optim.   Compacta  Contenido      FTS     Resto    Build");
+        Console.WriteLine(
+            "----------------------------------------------------------------------------------------------");
 
-        foreach (var measurement in measurements)
+        foreach (var item in measurements)
         {
             Console.WriteLine(
-                $"{measurement.Kind,-26} {FormatBytes(measurement.NormalBytes),8} {FormatBytes(measurement.OptimizedBytes),8} " +
-                $"{FormatBytes(measurement.CompactedBytes),8} {FormatBytes(measurement.ContentBytes),9} " +
-                $"{FormatBytes(measurement.FtsBytes),7} {FormatBytes(measurement.OtherBytes),7} {measurement.BuildTime.TotalSeconds,6:N1}s");
+                $"{item.Kind,-26} {ContentCompression.FormatBytes(item.Normal.DatabaseBytes),9} " +
+                $"{ContentCompression.FormatBytes(item.Optimized.DatabaseBytes),9} " +
+                $"{ContentCompression.FormatBytes(item.Compacted.DatabaseBytes),9} " +
+                $"{ContentCompression.FormatBytes(item.Compacted.ContentBytes),10} " +
+                $"{ContentCompression.FormatBytes(item.Compacted.FtsBytes),8} " +
+                $"{ContentCompression.FormatBytes(item.Compacted.OtherBytes),8} " +
+                $"{item.BuildTime.TotalSeconds,6:N1}s");
         }
     }
 
-    private static void PrintQueryTable(QueryBenchmarkResult result)
+    private static void PrintCompression(IReadOnlyList<CompressionVariant> variants)
     {
-        if (result.Queries.Count == 0)
+        Console.WriteLine();
+        Console.WriteLine("Compresión (texto UTF-8 completo):");
+        Console.WriteLine("Algoritmo  Nivel  Unidad          Bytes   Comprimido   Compr.  Descompr.");
+
+        foreach (var item in variants)
+        {
+            var unit = item.Unit == "documento" ? "documento" : $"{item.UnitBytes / 1024} KiB";
+            Console.WriteLine(
+                $"{item.Algorithm,-10} {item.Level,-6} {unit,-15} " +
+                $"{ContentCompression.FormatBytes(item.OriginalBytes),9} " +
+                $"{ContentCompression.FormatBytes(item.CompressedBytes),11} " +
+                $"{item.CompressTime.TotalSeconds,7:N2}s {item.DecompressTime.TotalSeconds,8:N2}s");
+        }
+    }
+
+    private static void PrintQueries(QueryBenchmarkResult result)
+    {
+        Console.WriteLine();
+        Console.WriteLine("Consultas (primer página, sin/con fragmentos):");
+        Console.WriteLine(
+            "Base                       Consulta              Coinc.  Pág. p95  Frag. p95  Docs  Verif.  Inflate");
+
+        foreach (var item in result.Queries)
+        {
+            Console.WriteLine(
+                $"{item.Base,-26} {item.Label,-22} {item.Matches,7} " +
+                $"{Ms(item.PageP95Ms),9} {Ms(item.FragmentP95Ms),10} " +
+                $"{item.FragmentDocuments,5} {item.FragmentsVerified,7} {item.InflateCallsPerRun,8}");
+        }
+    }
+
+    private static void PrintChecks(QueryBenchmarkResult result)
+    {
+        Console.WriteLine();
+        Console.WriteLine(
+            $"Mutación: {(result.Mutation.Passed ? "OK" : "FALLÓ")} · {result.Mutation.Message}");
+        Console.WriteLine(
+            $"Reconstrucción: {(result.Rebuild.Passed ? "OK" : "FALLÓ")} · {result.Rebuild.Message}");
+        Console.WriteLine(
+            $"highlight() nativo: {(result.Native.Passed ? "OK" : "FALLÓ")} · {result.Native.Message}");
+
+        if (result.Concurrency is not null)
+        {
+            var concurrency = result.Concurrency;
+            Console.WriteLine(
+                $"Concurrencia: {concurrency.Searches} búsquedas · obsoletos {concurrency.StaleResults} · " +
+                $"integridad {concurrency.IntegrityOk} · FTS {concurrency.FtsIntegrityOk} · " +
+                $"hijo terminado {concurrency.ChildKilled} · reconstrucción {concurrency.RebuildOk}");
+        }
+
+        if (result.Issues.Count > 0)
+        {
+            Console.WriteLine($"Verificación: {result.Issues.Count} discrepancia(s).");
+        }
+    }
+
+    private static void PrintRecommendation(
+        IReadOnlyList<BaseMeasurement> measurements,
+        QueryBenchmarkResult result)
+    {
+        var d1 = measurements.FirstOrDefault(item => item.Kind == ContentBaseKind.D1_CompressedContentless);
+        var d2 = measurements.FirstOrDefault(item => item.Kind == ContentBaseKind.D2_CompressedView);
+
+        if (d1 is null || d2 is null)
         {
             return;
         }
 
-        Console.WriteLine();
-        Console.WriteLine("Consultas FTS (primer página):");
-        Console.WriteLine("Base                         Consulta              Coinc.  Esper.  p50      p95");
+        var d1Fragment = result.Queries
+            .Where(item => item.Base == d1.Kind.ToString() && item.FragmentP95Ms is not null)
+            .Select(item => item.FragmentP95Ms!.Value)
+            .DefaultIfEmpty(0)
+            .Max();
+        var d2Fragment = result.Queries
+            .Where(item => item.Base == d2.Kind.ToString() && item.FragmentP95Ms is not null)
+            .Select(item => item.FragmentP95Ms!.Value)
+            .DefaultIfEmpty(0)
+            .Max();
+        var d2Inflate = result.Queries
+            .Where(item => item.Base == d2.Kind.ToString())
+            .Select(item => item.InflateCallsPerRun)
+            .DefaultIfEmpty(0)
+            .Max();
 
-        foreach (var query in result.Queries)
-        {
-            Console.WriteLine(
-                $"{query.Base,-26} {query.Label,-20} {query.Matches,6} {query.Expected,7} " +
-                $"{query.P50Ms,6:N2}ms {query.P95Ms,6:N2}ms{(query.Verified ? string.Empty : "  !")}");
-        }
+        Console.WriteLine();
+        Console.WriteLine("Cierre de la comparación D1/D2:");
+        Console.WriteLine(
+            $"  D1 {ContentCompression.FormatBytes(d1.Compacted.DatabaseBytes)} · " +
+            $"fragmento p95 máx {d1Fragment:N2} ms");
+        Console.WriteLine(
+            $"  D2 {ContentCompression.FormatBytes(d2.Compacted.DatabaseBytes)} · " +
+            $"fragmento p95 máx {d2Fragment:N2} ms · hasta {d2Inflate} descompresiones por consulta");
+        Console.WriteLine(
+            $"  Diferencia de tamaño (D2 - D1): " +
+            $"{ContentCompression.FormatBytes(d2.Compacted.DatabaseBytes - d1.Compacted.DatabaseBytes)}");
+        Console.WriteLine(
+            "  La recomendación final depende de si snippet()/highlight() nativos compensan el costo " +
+            "de mantener la vista y la función en todas las conexiones.");
     }
 
-    private static void PrintSnippets(QueryBenchmarkResult result)
+    private static (double P50, double P95) Percentiles(List<double> values)
     {
-        if (result.Snippets.Count == 0)
+        if (values.Count == 0)
         {
-            return;
+            return (0, 0);
         }
 
-        Console.WriteLine();
-        Console.WriteLine("Fragmentos D (descompresión + recorte):");
-
-        foreach (var snippet in result.Snippets)
-        {
-            Console.WriteLine(
-                $"{snippet.QueryLabel,-20} {snippet.Verified}/{snippet.Documents} docs · " +
-                $"p50 {snippet.P50Ms:N2} ms · p95 {snippet.P95Ms:N2} ms");
-        }
+        values.Sort();
+        var p50 = values[values.Count / 2];
+        var p95 = values[Math.Min(values.Count - 1, (int)Math.Ceiling(values.Count * 0.95) - 1)];
+        return (p50, p95);
     }
 
-    private static string FormatBytes(long bytes) => bytes >= 1024L * 1024 * 1024
-        ? $"{bytes / 1024.0 / 1024 / 1024:N2} GB"
-        : bytes >= 1024L * 1024
-            ? $"{bytes / 1024.0 / 1024:N1} MB"
-            : bytes >= 1024
-                ? $"{bytes / 1024.0:N1} KB"
-                : $"{bytes} B";
+    private static long Percentile(List<long> values, double percentile)
+    {
+        if (values.Count == 0)
+        {
+            return 0;
+        }
+
+        values.Sort();
+        var index = (int)Math.Ceiling(values.Count * percentile) - 1;
+        return values[Math.Clamp(index, 0, values.Count - 1)];
+    }
+
+    private static string Format(long bytes) => ContentCompression.FormatBytes(bytes);
+
+    private static string Ms(double? value) => value is null ? "—" : $"{value.Value:N2} ms";
+
+    private static string FormatNullable(double? value) =>
+        value is null ? string.Empty : value.Value.ToString("F2", CultureInfo.InvariantCulture);
 
     private static string Escape(string value) =>
-        value.Contains(',') || value.Contains('"') || value.Contains('\n')
+        value.Contains(',') || value.Contains('"') || value.Contains('\n') || value.Contains('\r')
             ? "\"" + value.Replace("\"", "\"\"", StringComparison.Ordinal) + "\""
             : value;
 
-    private static void TryDelete(string directory)
+    private static void TryDeleteDirectory(string directory)
     {
         try
         {
-            Directory.Delete(directory, recursive: true);
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {

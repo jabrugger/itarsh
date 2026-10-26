@@ -5,11 +5,13 @@ namespace Itarsh.Bench.Content;
 public sealed record ContentBenchLimits
 {
     public long MaxEpubBytes { get; init; } = 256L * 1024 * 1024;
+    public long MaxPdfBytes { get; init; } = 512L * 1024 * 1024;
     public long MaxEntryBytes { get; init; } = 32L * 1024 * 1024;
     public long MaxArchiveBytes { get; init; } = 512L * 1024 * 1024;
     public long MaxTextBytes { get; init; } = 64L * 1024 * 1024;
     public int MaxSpineItems { get; init; } = 2000;
     public int MaxEntries { get; init; } = 10000;
+    public int MaxPdfPages { get; init; } = 5000;
     public TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(60);
 }
 
@@ -21,6 +23,8 @@ public sealed record ContentBenchOptions(
     bool Keep,
     int Runs,
     int Warmup,
+    bool SkipConcurrency,
+    IReadOnlyList<int> BlockSizes,
     bool ShowHelp,
     ContentBenchLimits Limits)
 {
@@ -36,6 +40,8 @@ public sealed record ContentBenchOptions(
         var keep = false;
         var runs = 10;
         var warmup = 3;
+        var skipConcurrency = false;
+        var blocks = new List<int> { 32 * 1024, 64 * 1024 };
         var help = false;
         var limits = new ContentBenchLimits();
 
@@ -64,10 +70,33 @@ public sealed record ContentBenchOptions(
                 case "--warmup" when index + 1 < args.Length:
                     warmup = Math.Max(0, int.Parse(args[++index], CultureInfo.InvariantCulture));
                     break;
+                case "--skip-concurrency":
+                    skipConcurrency = true;
+                    break;
+                case "--blocks" when index + 1 < args.Length:
+                    blocks = args[++index]
+                        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                        .Select(value => Math.Clamp(int.Parse(value, CultureInfo.InvariantCulture), 1024, 1024 * 1024))
+                        .Distinct()
+                        .Order()
+                        .ToList();
+                    break;
                 case "--max-text-mb" when index + 1 < args.Length:
                     limits = limits with
                     {
                         MaxTextBytes = long.Parse(args[++index], CultureInfo.InvariantCulture) * 1024 * 1024
+                    };
+                    break;
+                case "--max-pdf-mb" when index + 1 < args.Length:
+                    limits = limits with
+                    {
+                        MaxPdfBytes = long.Parse(args[++index], CultureInfo.InvariantCulture) * 1024 * 1024
+                    };
+                    break;
+                case "--max-pdf-pages" when index + 1 < args.Length:
+                    limits = limits with
+                    {
+                        MaxPdfPages = int.Parse(args[++index], CultureInfo.InvariantCulture)
                     };
                     break;
                 case "--timeout" when index + 1 < args.Length:
@@ -87,7 +116,9 @@ public sealed record ContentBenchOptions(
 
         if (help)
         {
-            return new ContentBenchOptions(input ?? string.Empty, sample, seed, output ?? string.Empty, keep, runs, warmup, true, limits);
+            return new ContentBenchOptions(
+                input ?? string.Empty, sample, seed, output ?? string.Empty, keep, runs, warmup,
+                skipConcurrency, blocks, true, limits);
         }
 
         if (string.IsNullOrWhiteSpace(input))
@@ -97,77 +128,255 @@ public sealed record ContentBenchOptions(
 
         output ??= Path.Combine(Path.GetTempPath(), "itarsh-content-bench");
 
-        return new ContentBenchOptions(input, sample, seed, output, keep, runs, warmup, false, limits);
+        return new ContentBenchOptions(
+            input, sample, seed, output, keep, runs, warmup, skipConcurrency, blocks, false, limits);
     }
 
     public string HelpText => """
         Modo contenido:
-          --content RUTA       Carpeta con EPUB (obligatorio).
-          --sample N           Cantidad de EPUB a muestrear; 0 = todos (por defecto 60).
+          --content RUTA       Carpeta con EPUB y PDF (obligatorio).
+          --sample N           Cantidad de archivos a muestrear; 0 = todos (por defecto 60).
           --seed N             Semilla fija para la muestra (por defecto 12345).
           --out RUTA           Carpeta donde se conservan las bases y reportes.
           --keep               No borra la carpeta de la corrida.
           --runs N             Repeticiones por consulta (por defecto 10).
           --warmup N           Ejecuciones previas sin medir (por defecto 3).
-          --max-text-mb N      Límite de texto extraído por EPUB (por defecto 64).
-          --timeout S          Límite de tiempo por EPUB (por defecto 60 s).
+          --skip-concurrency   Omite el escenario de concurrencia y terminación abrupta.
+          --blocks N,M         Bloques de compresión en bytes (por defecto 32768,65536).
+          --max-text-mb N      Límite de texto extraído por archivo (por defecto 64).
+          --max-pdf-mb N       Límite de tamaño de PDF (por defecto 512).
+          --max-pdf-pages N    Límite de páginas por PDF (por defecto 5000).
+          --timeout S          Límite de tiempo por archivo (por defecto 60 s).
 
         Límites fijos:
           256 MB por EPUB, 32 MB por entrada descomprimida, 512 MB de
           descompresión acumulada, 2.000 ítems de spine y 10.000 entradas ZIP.
+
+        Extracción:
+          - EPUB: sigue el spine en orden, incluye linear="no" como contenido
+            auxiliar y separa secciones con un token de corte para que FTS no
+            invente frases entre ellas. Quedan fuera los recursos del manifest
+            que no están en el spine (navegación, portadas, audio, fuentes).
+          - PDF: texto por página con PdfPig. Sin OCR. Se conserva la cantidad
+            de páginas y el texto por página en el reporte, no en el índice.
+          - Un archivo sin texto es "sin texto", no un fallo. Un límite alcanzado
+            es "limitado" y no se inserta como si fuera completo.
         """;
 }
 
 public enum ExtractionStatus
 {
     Processed,
-    Failed,
-    Limited
+    NoText,
+    Limited,
+    Encrypted,
+    Failed
+}
+
+public enum ContentFormat
+{
+    Epub,
+    Pdf
 }
 
 public sealed record ExtractedContent(
     string SourcePath,
+    ContentFormat Format,
     string Title,
     string Language,
     string Text,
     long OriginalBytes,
     long TextBytes,
-    int SpineItems,
-    int SkippedSpineItems,
+    int Sections,
+    int AuxiliarySections,
+    int SkippedSections,
+    long AuxiliaryTextBytes,
+    int PageCount,
+    IReadOnlyList<int> PageTextOffsets,
     IReadOnlyList<string> Warnings,
     TimeSpan ExtractionTime);
 
 public sealed record ExtractionOutcome(
     ExtractionStatus Status,
     string SourcePath,
+    ContentFormat Format,
     long OriginalBytes,
     ExtractedContent? Content,
     string Message,
     TimeSpan Elapsed,
-    int SkippedSpineItems);
+    int SkippedSections);
+
+/// <summary>Documento ya extraído. El texto vive en un archivo temporal, no en memoria.</summary>
+public sealed record ExtractedDocument(
+    int Seq,
+    string SourcePath,
+    ContentFormat Format,
+    string Title,
+    string Language,
+    string TextPath,
+    long OriginalBytes,
+    long TextBytes,
+    int Sections,
+    int AuxiliarySections,
+    int SkippedSections,
+    long AuxiliaryTextBytes,
+    int PageCount,
+    IReadOnlyList<int> PageTextOffsets,
+    IReadOnlyList<string> Warnings,
+    TimeSpan ExtractionTime);
 
 public enum ContentBaseKind
 {
     A_Text,
     B_TextWordFts,
     C_IndexOnly,
-    D_CompressedWordFts,
+    D1_CompressedContentless,
+    D2_CompressedView,
     E_TextTrigram
+}
+
+public sealed record StorageSnapshot(
+    long DatabaseBytes,
+    long PageBytes,
+    long ContentBytes,
+    long FtsBytes,
+    long FreeBytes,
+    long OtherBytes,
+    long WalBytes,
+    long ShmBytes,
+    long JournalBytes,
+    bool PageAccurate)
+{
+    public long AuxiliaryBytes => WalBytes + ShmBytes + JournalBytes;
+}
+
+public sealed record ResourceUsage(
+    long PeakWorkingSetBytes,
+    long PeakPrivateBytes,
+    long CurrentWorkingSetBytes,
+    long PeakDirectoryBytes,
+    TimeSpan CpuTime,
+    TimeSpan Duration,
+    int Samples)
+{
+    public static ResourceUsage Empty { get; } = new(0, 0, 0, 0, TimeSpan.Zero, TimeSpan.Zero, 0);
 }
 
 public sealed record BaseMeasurement(
     ContentBaseKind Kind,
     string DatabasePath,
-    long NormalBytes,
-    long OptimizedBytes,
-    long CompactedBytes,
-    long ContentBytes,
-    long FtsBytes,
-    long OtherBytes,
-    long WalBytes,
-    long ShmBytes,
-    long PageBytes,
+    int DocumentCount,
+    long TextBytes,
+    long CompressedBytes,
+    StorageSnapshot Normal,
+    StorageSnapshot Optimized,
+    StorageSnapshot Compacted,
+    long MaxObservedRunDirectoryBytes,
     TimeSpan BuildTime,
     TimeSpan CompressionTime,
     TimeSpan OptimizeTime,
-    TimeSpan VacuumTime);
+    TimeSpan VacuumTime,
+    ResourceUsage BuildResources,
+    ResourceUsage TotalResources);
+
+public sealed record CompressionVariant(
+    string Algorithm,
+    string Level,
+    string Unit,
+    int UnitBytes,
+    long OriginalBytes,
+    long CompressedBytes,
+    TimeSpan CompressTime,
+    TimeSpan DecompressTime,
+    long PeakWorkingSetBytes,
+    int Units);
+
+public sealed record BlockLocatorMeasurement(
+    int BlockBytes,
+    string Target,
+    int Blocks,
+    int BlocksRead,
+    long BytesRead,
+    double LocateP50Ms,
+    double LocateP95Ms,
+    double AllP50Ms,
+    double AllP95Ms,
+    bool Found);
+
+public sealed record QueryMeasurement(
+    string Base,
+    string Label,
+    string Query,
+    int Matches,
+    int Expected,
+    bool SetVerified,
+    double PageP50Ms,
+    double PageP95Ms,
+    double? FragmentP50Ms,
+    double? FragmentP95Ms,
+    double? ReadP50Ms,
+    double? ReadP95Ms,
+    double? DecompressP50Ms,
+    double? DecompressP95Ms,
+    double? SelectP50Ms,
+    double? SelectP95Ms,
+    double? FreshConnectionP50Ms,
+    double? FreshConnectionP95Ms,
+    int FragmentDocuments,
+    int FragmentsVerified,
+    int InflateCallsPerRun,
+    string Note);
+
+public sealed record BaseQueryResources(string Base, ResourceUsage Usage, long InflateCalls);
+
+public sealed record NativeCheck(string Base, bool Passed, string Message);
+
+public sealed record SnippetCheck(
+    string Base,
+    string Label,
+    int Documents,
+    int Verified,
+    IReadOnlyList<string> Failures);
+
+public sealed record MutationCheck(bool Passed, string Message);
+
+public sealed record RebuildCheck(bool Passed, string Message, int Documents, int InflateCalls);
+
+public sealed record ConcurrencyResult(
+    bool SearchesCompleted,
+    int Searches,
+    int StaleResults,
+    int BatchDocuments,
+    bool Cancelled,
+    bool ChildKilled,
+    bool IntegrityOk,
+    bool FtsIntegrityOk,
+    bool RebuildOk,
+    string Message);
+
+public sealed record QueryBenchmarkResult(
+    IReadOnlyList<QueryMeasurement> Queries,
+    IReadOnlyList<SnippetCheck> Snippets,
+    MutationCheck Mutation,
+    RebuildCheck Rebuild,
+    NativeCheck Native,
+    ConcurrencyResult? Concurrency,
+    IReadOnlyList<BaseQueryResources> Resources,
+    int Runs,
+    int Warmup,
+    IReadOnlyList<string> Issues);
+
+public sealed record ExtractionSummary(
+    int Selected,
+    int Processed,
+    int NoText,
+    int Limited,
+    int Encrypted,
+    int Failed,
+    long SelectedBytes,
+    long ProcessedBytes,
+    long TextBytes,
+    long AuxiliaryTextBytes,
+    int SkippedSections,
+    TimeSpan WallTime,
+    TimeSpan SumTime);

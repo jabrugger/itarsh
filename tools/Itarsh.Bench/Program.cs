@@ -9,6 +9,11 @@ using Itarsh.Infrastructure.FileSystem;
 using Itarsh.Infrastructure.Sqlite;
 using Microsoft.Data.Sqlite;
 
+if (args.Length >= 3 && args[0].Equals("--child-mutate", StringComparison.Ordinal))
+{
+    return ChildMutations.Run(args[1], int.Parse(args[2], CultureInfo.InvariantCulture));
+}
+
 if (args.Any(argument => argument.Equals("--content", StringComparison.Ordinal)))
 {
     return await ContentBenchmark.RunAsync(args);

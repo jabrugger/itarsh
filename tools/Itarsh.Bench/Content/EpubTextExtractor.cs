@@ -14,6 +14,13 @@ namespace Itarsh.Bench.Content;
 /// </summary>
 public static class EpubTextExtractor
 {
+    /// <summary>
+    /// Token que separa secciones para que FTS no invente frases entre ellas.
+    /// Es una palabra improbable, se conserva en el texto y se descarta al
+    /// construir fragmentos.
+    /// </summary>
+    public const string SectionBoundaryToken = "itarshsectionboundary";
+
     private static readonly HashSet<string> BlockElements = new(StringComparer.OrdinalIgnoreCase)
     {
         "address", "article", "aside", "blockquote", "body", "dd", "div", "dl",
@@ -43,10 +50,13 @@ public static class EpubTextExtractor
         var originalBytes = 0L;
 
         ExtractionOutcome Fail(string message) =>
-            new(ExtractionStatus.Failed, path, originalBytes, null, message, stopwatch.Elapsed, skipped);
+            new(ExtractionStatus.Failed, path, ContentFormat.Epub, originalBytes, null, message, stopwatch.Elapsed, skipped);
 
         ExtractionOutcome Limit(string message) =>
-            new(ExtractionStatus.Limited, path, originalBytes, null, message, stopwatch.Elapsed, skipped);
+            new(ExtractionStatus.Limited, path, ContentFormat.Epub, originalBytes, null, message, stopwatch.Elapsed, skipped);
+
+        ExtractionOutcome NoText(string message) =>
+            new(ExtractionStatus.NoText, path, ContentFormat.Epub, originalBytes, null, message, stopwatch.Elapsed, skipped);
 
         try
         {
@@ -64,7 +74,9 @@ public static class EpubTextExtractor
                 return Limit("El ZIP supera la cantidad máxima de entradas.");
             }
 
-            var entries = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
+            // Los nombres internos del ZIP son sensibles a mayúsculas y usan '/'.
+            // No se aplican reglas de rutas de Windows ni se normaliza la caja.
+            var entries = new Dictionary<string, ZipArchiveEntry>(StringComparer.Ordinal);
 
             foreach (var entry in archive.Entries)
             {
@@ -111,6 +123,7 @@ public static class EpubTextExtractor
                 var id = item.Attribute("id")?.Value;
                 var href = item.Attribute("href")?.Value;
                 var mediaType = item.Attribute("media-type")?.Value ?? string.Empty;
+                var properties = item.Attribute("properties")?.Value;
 
                 if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(href))
                 {
@@ -121,7 +134,7 @@ public static class EpubTextExtractor
 
                 if (resolved is not null)
                 {
-                    manifest.TryAdd(id, new ManifestItem(resolved, mediaType, item.Attribute("properties")?.Value));
+                    manifest.TryAdd(id, new ManifestItem(resolved, mediaType, properties));
                 }
             }
 
@@ -149,11 +162,35 @@ public static class EpubTextExtractor
                 .FirstOrDefault(element => element.Name.LocalName == "language")
                 ?.Value ?? string.Empty;
 
+            // Un mismo recurso puede aparecer como lineal y auxiliar. Gana la
+            // aparición lineal para no duplicar ni clasificar mal el contenido.
+            var mainHrefs = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var itemRef in spineRefs)
+            {
+                if (IsAuxiliary(itemRef))
+                {
+                    continue;
+                }
+
+                var idRef = itemRef.Attribute("idref")?.Value;
+
+                if (idRef is not null
+                    && manifest.TryGetValue(idRef, out var item)
+                    && IsTextMedium(item.MediaType, item.Href)
+                    && !IsNavigation(item))
+                {
+                    mainHrefs.Add(item.Href);
+                }
+            }
+
             var text = new StringBuilder();
             var textBytes = 0L;
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
             var warnings = new List<string>();
-            var processedSpine = 0;
+            var mainSections = 0;
+            var auxiliarySections = 0;
+            var auxiliaryTextBytes = 0L;
 
             foreach (var itemRef in spineRefs)
             {
@@ -161,15 +198,9 @@ public static class EpubTextExtractor
                 CheckTime(stopwatch, limits);
 
                 var idRef = itemRef.Attribute("idref")?.Value;
-                var linear = itemRef.Attribute("linear")?.Value;
+                var isAuxiliary = IsAuxiliary(itemRef);
 
                 if (string.IsNullOrWhiteSpace(idRef))
-                {
-                    skipped++;
-                    continue;
-                }
-
-                if (string.Equals(linear, "no", StringComparison.OrdinalIgnoreCase))
                 {
                     skipped++;
                     continue;
@@ -180,7 +211,13 @@ public static class EpubTextExtractor
                     return Fail($"El spine referencia un ítem inexistente: {idRef}.");
                 }
 
-                if (!IsTextMedia(item.MediaType, item.Href))
+                if (!IsTextMedium(item.MediaType, item.Href) || IsNavigation(item))
+                {
+                    skipped++;
+                    continue;
+                }
+
+                if (isAuxiliary && mainHrefs.Contains(item.Href))
                 {
                     skipped++;
                     continue;
@@ -206,29 +243,40 @@ public static class EpubTextExtractor
                     ref totalRead,
                     isMetadata: false);
 
-                var (chapterText, usedFallback) = ExtractHtmlText(html);
+                var (sectionText, usedFallback) = ExtractHtmlText(html);
 
                 if (usedFallback)
                 {
                     warnings.Add($"HTML no XML: {item.Href}");
                 }
 
-                if (string.IsNullOrWhiteSpace(chapterText))
+                if (string.IsNullOrWhiteSpace(sectionText))
                 {
                     skipped++;
                     continue;
                 }
 
+                var trimmed = sectionText.Trim();
+                var sectionBytes = Encoding.UTF8.GetByteCount(trimmed);
+
                 if (text.Length > 0)
                 {
-                    text.Append("\n\n");
-                    textBytes += 2;
+                    text.Append("\n\n").Append(SectionBoundaryToken).Append("\n\n");
+                    textBytes += SectionBoundaryToken.Length + 4;
                 }
 
-                var trimmed = chapterText.Trim();
                 text.Append(trimmed);
-                textBytes += Encoding.UTF8.GetByteCount(trimmed);
-                processedSpine++;
+                textBytes += sectionBytes;
+
+                if (isAuxiliary)
+                {
+                    auxiliarySections++;
+                    auxiliaryTextBytes += sectionBytes;
+                }
+                else
+                {
+                    mainSections++;
+                }
 
                 if (textBytes > limits.MaxTextBytes)
                 {
@@ -236,25 +284,38 @@ public static class EpubTextExtractor
                 }
             }
 
-            if (processedSpine == 0 || string.IsNullOrWhiteSpace(text.ToString()))
+            if (mainSections == 0 && auxiliarySections == 0)
             {
-                return Fail("No se encontró texto en el spine.");
+                return NoText("No se encontró texto en el spine.");
             }
 
             var extracted = text.ToString().Trim();
             var content = new ExtractedContent(
                 path,
+                ContentFormat.Epub,
                 title,
                 language,
                 extracted,
                 originalBytes,
                 Encoding.UTF8.GetByteCount(extracted),
-                processedSpine,
+                mainSections,
+                auxiliarySections,
                 skipped,
+                auxiliaryTextBytes,
+                PageCount: 0,
+                PageTextOffsets: Array.Empty<int>(),
                 warnings,
                 stopwatch.Elapsed);
 
-            return new ExtractionOutcome(ExtractionStatus.Processed, path, originalBytes, content, string.Empty, stopwatch.Elapsed, skipped);
+            return new ExtractionOutcome(
+                ExtractionStatus.Processed,
+                path,
+                ContentFormat.Epub,
+                originalBytes,
+                content,
+                string.Empty,
+                stopwatch.Elapsed,
+                skipped);
         }
         catch (LimitReachedException exception)
         {
@@ -269,11 +330,23 @@ public static class EpubTextExtractor
             or UnauthorizedAccessException
             or XmlException
             or NotSupportedException
-            or FormatException)
+            or FormatException
+            or UriFormatException)
         {
             return Fail(exception.Message);
         }
     }
+
+    public static bool IsNavigation(ManifestItem item) =>
+        item.Properties is not null
+        && item.Properties.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Any(value => value.Equals("nav", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsAuxiliary(XElement itemRef) =>
+        string.Equals(
+            itemRef.Attribute("linear")?.Value,
+            "no",
+            StringComparison.OrdinalIgnoreCase);
 
     private static string ReadTextEntry(
         ZipArchiveEntry entry,
@@ -433,7 +506,7 @@ public static class EpubTextExtractor
         return normalized.Trim();
     }
 
-    private static bool IsTextMedia(string mediaType, string href)
+    private static bool IsTextMedium(string mediaType, string href)
     {
         if (mediaType.Equals("application/xhtml+xml", StringComparison.OrdinalIgnoreCase)
             || mediaType.Equals("text/html", StringComparison.OrdinalIgnoreCase)
@@ -442,7 +515,17 @@ public static class EpubTextExtractor
             return true;
         }
 
-        var extension = Path.GetExtension(href);
+        // Extensión del último segmento del nombre interno, sin reglas de Windows.
+        var lastSlash = href.LastIndexOf('/');
+        var name = lastSlash >= 0 ? href[(lastSlash + 1)..] : href;
+        var dot = name.LastIndexOf('.');
+
+        if (dot < 0)
+        {
+            return false;
+        }
+
+        var extension = name[dot..];
         return extension.Equals(".xhtml", StringComparison.OrdinalIgnoreCase)
             || extension.Equals(".html", StringComparison.OrdinalIgnoreCase)
             || extension.Equals(".htm", StringComparison.OrdinalIgnoreCase);
@@ -469,7 +552,7 @@ public static class EpubTextExtractor
     }
 
     private static string NormalizeEntryName(string name) =>
-        name.Replace('\\', '/').TrimStart('/');
+        name.TrimStart('/');
 
     private static void CheckTime(Stopwatch stopwatch, ContentBenchLimits limits)
     {
@@ -479,7 +562,7 @@ public static class EpubTextExtractor
         }
     }
 
-    private sealed record ManifestItem(string Href, string MediaType, string? Properties);
+    public sealed record ManifestItem(string Href, string MediaType, string? Properties);
 
     private sealed class LimitReachedException(string message) : Exception(message);
 }

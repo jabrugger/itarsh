@@ -1,70 +1,30 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
-using System.Text.RegularExpressions;
-using Itarsh.Core.Text;
 using Microsoft.Data.Sqlite;
 
 namespace Itarsh.Bench.Content;
 
-public enum ContentQueryKind
-{
-    Word,
-    MultiWord,
-    Phrase,
-    Substring
-}
-
-public sealed record ContentQuerySpec(
-    string Label,
-    ContentQueryKind Kind,
-    IReadOnlyList<string> Terms,
-    string? Substring,
-    string FtsQuery);
-
-public sealed record QueryMeasurement(
-    string Base,
-    string Label,
-    string Query,
-    int Matches,
-    int Expected,
-    bool Verified,
-    double P50Ms,
-    double P95Ms,
-    int Runs);
-
-public sealed record SnippetMeasurement(
-    string QueryLabel,
-    int Documents,
-    int Verified,
-    double P50Ms,
-    double P95Ms,
-    string Warning);
-
-public sealed record MutationCheck(bool Passed, string Message);
-
-public sealed record QueryBenchmarkResult(
-    IReadOnlyList<QueryMeasurement> Queries,
-    IReadOnlyList<SnippetMeasurement> Snippets,
-    MutationCheck Mutation,
-    IReadOnlyList<string> Issues);
-
 public static class ContentQueryBenchmark
 {
-    private static readonly Regex WordPattern = new(@"[\p{L}\p{N}]+", RegexOptions.Compiled);
+    private const int PageSize = 10;
 
     public static QueryBenchmarkResult Run(
         IReadOnlyList<(ContentBaseKind Kind, string DatabasePath)> databases,
-        IReadOnlyList<ExtractedContent> documents,
+        IReadOnlyList<PlannedQuery> plan,
         int runs,
         int warmup,
+        string workDirectory,
+        bool skipConcurrency,
         CancellationToken cancellationToken)
     {
-        var analysis = new Analysis(documents);
-        var specs = analysis.BuildQueries();
         var queries = new List<QueryMeasurement>();
-        var snippets = new List<SnippetMeasurement>();
+        var snippets = new List<SnippetCheck>();
         var issues = new List<string>();
+        var resources = new List<BaseQueryResources>();
+        NativeCheck native = new("—", false, "No se evaluó highlight().");
+
+        Directory.CreateDirectory(workDirectory);
 
         foreach (var (kind, path) in databases)
         {
@@ -75,297 +35,230 @@ public static class ContentQueryBenchmark
                 continue;
             }
 
+            using var monitor = new ResourceMonitor();
+            var inflateBefore = ContentCompression.InflateCalls;
             using var connection = ContentDatabaseBuilder.Open(path);
 
-            foreach (var spec in specs)
+            foreach (var planned in plan)
             {
-                if (kind is not ContentBaseKind.E_TextTrigram && spec.Kind == ContentQueryKind.Substring)
+                var spec = planned.Spec;
+
+                if (spec.Kind == ContentQueryKind.Substring && kind != ContentBaseKind.E_TextTrigram)
                 {
                     continue;
                 }
 
-                var expected = analysis.ExpectedCount(spec, kind);
-                var matches = CountMatches(connection, spec.FtsQuery);
-                var verified = matches == expected;
+                if (spec.Kind != ContentQueryKind.Substring && kind == ContentBaseKind.E_TextTrigram)
+                {
+                    continue;
+                }
+
+                var actual = QuerySet(connection, spec.FtsQuery);
+                var verified = actual.SetEquals(planned.ExpectedSeqs);
 
                 if (!verified)
                 {
-                    issues.Add($"{kind} / {spec.Label}: FTS={matches}, esperado={expected}.");
+                    issues.Add(
+                        $"{kind} / {spec.Label}: FTS={actual.Count}, esperado={planned.ExpectedSeqs.Count}.");
                 }
 
-                var times = new List<double>(runs);
-                var page = ExecutePage(connection, spec.FtsQuery, 10);
+                var pageTimes = Measure(
+                    () => _ = ExecutePage(connection, spec.FtsQuery),
+                    runs,
+                    warmup,
+                    cancellationToken);
+                var (pageP50, pageP95) = Percentiles(pageTimes);
 
-                for (var index = 0; index < warmup; index++)
+                double? freshP50 = null;
+                double? freshP95 = null;
+
+                if (spec.Label == "Palabra frecuente")
                 {
-                    ExecutePage(connection, spec.FtsQuery, 10);
+                    var fresh = Measure(
+                        () =>
+                        {
+                            using var freshConnection = ContentDatabaseBuilder.Open(path, pooling: false);
+                            _ = ExecutePage(freshConnection, spec.FtsQuery);
+                        },
+                        runs,
+                        warmup,
+                        cancellationToken);
+                    (freshP50, freshP95) = Percentiles(fresh);
                 }
 
-                for (var index = 0; index < runs; index++)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var watch = Stopwatch.StartNew();
-                    _ = ExecutePage(connection, spec.FtsQuery, 10);
-                    watch.Stop();
-                    times.Add(watch.Elapsed.TotalMilliseconds);
-                }
+                double? fragmentP50 = null;
+                double? fragmentP95 = null;
+                double? readP50 = null;
+                double? readP95 = null;
+                double? decompressP50 = null;
+                double? decompressP95 = null;
+                double? selectP50 = null;
+                double? selectP95 = null;
+                var fragmentDocuments = 0;
+                var fragmentsVerified = 0;
+                var inflateCallsPerRun = 0;
+                var note = string.Empty;
 
-                var (p50, p95) = Percentiles(times);
-                queries.Add(new QueryMeasurement(
-                    kind.ToString(),
-                    spec.Label,
-                    spec.FtsQuery,
-                    matches,
-                    expected,
-                    verified,
-                    p50,
-                    p95,
-                    runs));
-
-                if (kind == ContentBaseKind.D_CompressedWordFts && page.Count > 0)
+                if (kind is ContentBaseKind.D1_CompressedContentless)
                 {
-                    var snippet = MeasureSnippets(
+                    var fragments = MeasureOwnFragments(
                         connection,
                         spec,
-                        page,
-                        documents,
                         runs,
                         warmup,
                         cancellationToken,
                         issues);
-                    snippets.Add(snippet);
+                    fragmentP50 = fragments.P50;
+                    fragmentP95 = fragments.P95;
+                    readP50 = fragments.ReadP50;
+                    readP95 = fragments.ReadP95;
+                    decompressP50 = fragments.DecompressP50;
+                    decompressP95 = fragments.DecompressP95;
+                    selectP50 = fragments.SelectP50;
+                    selectP95 = fragments.SelectP95;
+                    fragmentDocuments = fragments.Documents;
+                    fragmentsVerified = fragments.Verified;
+                    inflateCallsPerRun = fragments.Documents;
+                    note = "D1: lectura de BLOB, zlib y fragmento propio.";
+
+                    snippets.Add(new SnippetCheck(
+                        kind.ToString(), spec.Label, fragments.Documents, fragments.Verified, fragments.Failures));
                 }
-            }
-        }
-
-        var mutation = VerifyMutations(databases);
-        return new QueryBenchmarkResult(queries, snippets, mutation, issues);
-    }
-
-    private static SnippetMeasurement MeasureSnippets(
-        SqliteConnection connection,
-        ContentQuerySpec spec,
-        IReadOnlyList<long> page,
-        IReadOnlyList<ExtractedContent> documents,
-        int runs,
-        int warmup,
-        CancellationToken cancellationToken,
-        List<string> issues)
-    {
-        var tokens = spec.Terms;
-        var verified = 0;
-        var warning = string.Empty;
-
-        foreach (var seq in page)
-        {
-            if (seq < 1 || seq > documents.Count)
-            {
-                warning = "Resultado de FTS fuera del rango de documentos.";
-                continue;
-            }
-
-            try
-            {
-                var compressed = ContentDatabaseBuilder.ReadCompressedText(connection, seq);
-                var text = ContentCompression.Decompress(compressed);
-
-                if (!string.Equals(text, documents[(int)seq - 1].Text, StringComparison.Ordinal))
+                else if (kind is ContentBaseKind.D2_CompressedView or ContentBaseKind.B_TextWordFts
+                    or ContentBaseKind.E_TextTrigram)
                 {
-                    warning = "El texto descomprimido no coincide con el extraído.";
-                    continue;
+                    var fragments = MeasureNativeFragments(
+                        connection,
+                        spec,
+                        kind,
+                        runs,
+                        warmup,
+                        cancellationToken,
+                        issues);
+                    fragmentP50 = fragments.P50;
+                    fragmentP95 = fragments.P95;
+                    fragmentDocuments = fragments.Documents;
+                    fragmentsVerified = fragments.Verified;
+                    inflateCallsPerRun = fragments.InflateCallsPerRun;
+                    note = kind == ContentBaseKind.D2_CompressedView
+                        ? spec.Kind is ContentQueryKind.Phrase or ContentQueryKind.MultiWord
+                            ? "D2: texto de la vista + selección propia (frase/multi)."
+                            : "D2: snippet() nativo sobre vista con descompresión."
+                        : spec.Kind is ContentQueryKind.Phrase or ContentQueryKind.MultiWord
+                            ? "Texto almacenado + selección propia (frase/multi)."
+                            : "Fragmento nativo de FTS5 sobre texto almacenado.";
+
+                    snippets.Add(new SnippetCheck(
+                        kind.ToString(), spec.Label, fragments.Documents, fragments.Verified, fragments.Failures));
                 }
-
-                var snippet = BuildSnippet(text, tokens);
-
-                if (snippet.Verified)
+                else
                 {
-                    verified++;
+                    note = "C: sin texto almacenado, no hay fragmentos.";
                 }
+
+                queries.Add(new QueryMeasurement(
+                    kind.ToString(),
+                    spec.Label,
+                    spec.FtsQuery,
+                    actual.Count,
+                    planned.ExpectedSeqs.Count,
+                    verified,
+                    pageP50,
+                    pageP95,
+                    fragmentP50,
+                    fragmentP95,
+                    readP50,
+                    readP95,
+                    decompressP50,
+                    decompressP95,
+                    selectP50,
+                    selectP95,
+                    freshP50,
+                    freshP95,
+                    fragmentDocuments,
+                    fragmentsVerified,
+                    inflateCallsPerRun,
+                    note));
             }
-            catch (Exception exception) when (exception is InvalidOperationException or IOException)
+
+            if (kind == ContentBaseKind.D2_CompressedView && native.Base == "—")
             {
-                warning = exception.Message;
+                native = CheckNativeHighlight(connection, plan, issues);
+            }
+
+            var usage = monitor.Stop();
+            resources.Add(new BaseQueryResources(
+                kind.ToString(),
+                usage,
+                ContentCompression.InflateCalls - inflateBefore));
+        }
+
+        var d1 = databases.FirstOrDefault(item => item.Kind == ContentBaseKind.D1_CompressedContentless);
+        var d2 = databases.FirstOrDefault(item => item.Kind == ContentBaseKind.D2_CompressedView);
+
+        var mutation = new MutationCheck(false, "No se evaluó.");
+        var rebuild = new RebuildCheck(false, "No se evaluó.", 0, 0);
+        ConcurrencyResult? concurrency = null;
+
+        if (d1.DatabasePath is not null)
+        {
+            var copy = Path.Combine(workDirectory, "d1-copy.db");
+            ContentDatabaseBuilder.CopyDatabase(d1.DatabasePath, copy);
+            rebuild = ContentDatabaseBuilder.Rebuild(ContentBaseKind.D1_CompressedContentless, copy);
+            mutation = ContentDatabaseBuilder.VerifyMutation(
+                ContentBaseKind.D1_CompressedContentless,
+                copy,
+                Path.Combine(workDirectory, "d1-mutation.db"));
+
+            if (!skipConcurrency)
+            {
+                concurrency = ConcurrencyBenchmark.Run(copy, workDirectory, cancellationToken);
             }
         }
 
-        var times = new List<double>(runs);
-
-        for (var index = 0; index < warmup; index++)
+        if (d2.DatabasePath is not null)
         {
-            ReadPage(connection, page, tokens);
+            var copy = Path.Combine(workDirectory, "d2-copy.db");
+            ContentDatabaseBuilder.CopyDatabase(d2.DatabasePath, copy);
+            var d2Rebuild = ContentDatabaseBuilder.Rebuild(ContentBaseKind.D2_CompressedView, copy);
+
+            rebuild = new RebuildCheck(
+                rebuild.Passed && d2Rebuild.Passed,
+                $"{rebuild.Message} {d2Rebuild.Message}".Trim(),
+                rebuild.Documents + d2Rebuild.Documents,
+                rebuild.InflateCalls + d2Rebuild.InflateCalls);
+
+            var d2Mutation = ContentDatabaseBuilder.VerifyMutation(
+                ContentBaseKind.D2_CompressedView,
+                copy,
+                Path.Combine(workDirectory, "d2-mutation.db"));
+
+            mutation = new MutationCheck(
+                mutation.Passed && d2Mutation.Passed,
+                $"D1: {mutation.Message} D2: {d2Mutation.Message}");
         }
 
-        for (var index = 0; index < runs; index++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var watch = Stopwatch.StartNew();
-            ReadPage(connection, page, tokens);
-            watch.Stop();
-            times.Add(watch.Elapsed.TotalMilliseconds);
-        }
-
-        if (verified < page.Count && string.IsNullOrEmpty(warning))
-        {
-            warning = "Algunos fragmentos no contienen el término buscado.";
-        }
-
-        var (p50, p95) = Percentiles(times);
-        return new SnippetMeasurement(spec.Label, page.Count, verified, p50, p95, warning);
+        return new QueryBenchmarkResult(
+            queries, snippets, mutation, rebuild, native, concurrency, resources, runs, warmup, issues);
     }
 
-    private static void ReadPage(
-        SqliteConnection connection,
-        IReadOnlyList<long> page,
-        IReadOnlyList<string> tokens)
-    {
-        foreach (var seq in page)
-        {
-            var bytes = ContentDatabaseBuilder.ReadCompressedText(connection, seq);
-            var text = ContentCompression.Decompress(bytes);
-            _ = BuildSnippet(text, tokens);
-        }
-    }
-
-    private static (string Text, bool Verified) BuildSnippet(string text, IReadOnlyList<string> tokens)
-    {
-        var matches = SearchText.FindMatches(text, tokens);
-
-        if (matches.Count == 0)
-        {
-            var fallback = text.Length <= 240 ? text : text[..240];
-            return (NormalizeSnippet(fallback), false);
-        }
-
-        var match = matches[0];
-        var start = Math.Max(0, match.Start - 80);
-        var length = Math.Min(260, text.Length - start);
-        var snippet = text.Substring(start, length);
-        return (NormalizeSnippet(snippet), SearchText.FindMatches(snippet, tokens).Count > 0);
-    }
-
-    private static string NormalizeSnippet(string value) =>
-        Regex.Replace(value, @"\s+", " ").Trim();
-
-    private static MutationCheck VerifyMutations(
-        IReadOnlyList<(ContentBaseKind Kind, string DatabasePath)> databases)
-    {
-        var d = databases.FirstOrDefault(item => item.Kind == ContentBaseKind.D_CompressedWordFts);
-
-        if (d.DatabasePath is null)
-        {
-            return new MutationCheck(false, "No se construyó la base D.");
-        }
-
-        try
-        {
-            using var connection = ContentDatabaseBuilder.Open(d.DatabasePath);
-            var seq = Convert.ToInt64(
-                Scalar(connection, "SELECT COALESCE(MAX(seq), 0) + 1 FROM documents;"),
-                CultureInfo.InvariantCulture);
-
-            var alpha = "zzalphaunico";
-            var beta = "zzgammaunico";
-            var original = ContentCompression.Compress(alpha);
-
-            using (var transaction = connection.BeginTransaction())
-            {
-                using var insert = connection.CreateCommand();
-                insert.Transaction = transaction;
-                insert.CommandText = """
-                    INSERT INTO documents (
-                        seq, source_path, title, language, original_bytes, text_bytes, compressed_bytes, text_zlib)
-                    VALUES ($seq, 'mutation-check', 'mutation-check', '', 0, $textBytes, $compressedBytes, $blob);
-                    """;
-                insert.Add("$seq", seq);
-                insert.Add("$textBytes", Encoding.UTF8.GetByteCount(alpha));
-                insert.Add("$compressedBytes", original.Length);
-                insert.Add("$blob", original);
-                insert.ExecuteNonQuery();
-
-                using var fts = connection.CreateCommand();
-                fts.Transaction = transaction;
-                fts.CommandText = "INSERT INTO docs_fts (rowid, text) VALUES ($seq, $text);";
-                fts.Add("$seq", seq);
-                fts.Add("$text", alpha);
-                fts.ExecuteNonQuery();
-
-                transaction.Commit();
-            }
-
-            var inserted = CountMatches(connection, Quote(alpha)) == 1;
-
-            using (var transaction = connection.BeginTransaction())
-            {
-                var replacement = ContentCompression.Compress(beta);
-
-                using var update = connection.CreateCommand();
-                update.Transaction = transaction;
-                update.CommandText = """
-                    UPDATE documents
-                       SET text_zlib = $blob, text_bytes = $textBytes, compressed_bytes = $compressedBytes
-                     WHERE seq = $seq;
-                    """;
-                update.Add("$blob", replacement);
-                update.Add("$textBytes", Encoding.UTF8.GetByteCount(beta));
-                update.Add("$compressedBytes", replacement.Length);
-                update.Add("$seq", seq);
-                update.ExecuteNonQuery();
-
-                using var deleteFts = connection.CreateCommand();
-                deleteFts.Transaction = transaction;
-                deleteFts.CommandText = "DELETE FROM docs_fts WHERE rowid = $seq;";
-                deleteFts.Add("$seq", seq);
-                deleteFts.ExecuteNonQuery();
-
-                using var insertFts = connection.CreateCommand();
-                insertFts.Transaction = transaction;
-                insertFts.CommandText = "INSERT INTO docs_fts (rowid, text) VALUES ($seq, $text);";
-                insertFts.Add("$seq", seq);
-                insertFts.Add("$text", beta);
-                insertFts.ExecuteNonQuery();
-
-                transaction.Commit();
-            }
-
-            var oldGone = CountMatches(connection, Quote(alpha)) == 0;
-            var newFound = CountMatches(connection, Quote(beta)) == 1;
-
-            using (var transaction = connection.BeginTransaction())
-            {
-                using var delete = connection.CreateCommand();
-                delete.Transaction = transaction;
-                delete.CommandText = """
-                    DELETE FROM docs_fts WHERE rowid = $seq;
-                    DELETE FROM documents WHERE seq = $seq;
-                    """;
-                delete.Add("$seq", seq);
-                delete.ExecuteNonQuery();
-                transaction.Commit();
-            }
-
-            var deleted = CountMatches(connection, Quote(beta)) == 0;
-            var passed = inserted && oldGone && newFound && deleted;
-            var message = passed
-                ? "Alta, actualización y baja sin coincidencias obsoletas."
-                : $"Alta={inserted}, viejo ausente={oldGone}, nuevo={newFound}, baja={deleted}.";
-
-            return new MutationCheck(passed, message);
-        }
-        catch (Exception exception) when (exception is SqliteException or InvalidOperationException)
-        {
-            return new MutationCheck(false, exception.Message);
-        }
-    }
-
-    private static int CountMatches(SqliteConnection connection, string query)
+    private static HashSet<int> QuerySet(SqliteConnection connection, string query)
     {
         using var command = connection.CreateCommand();
-        command.CommandText = "SELECT COUNT(*) FROM docs_fts WHERE docs_fts MATCH $query;";
+        command.CommandText = "SELECT rowid FROM docs_fts WHERE docs_fts MATCH $query;";
         command.Add("$query", query);
-        return (int)Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture);
+        var set = new HashSet<int>();
+        using var reader = command.ExecuteReader();
+
+        while (reader.Read())
+        {
+            set.Add((int)reader.GetInt64(0));
+        }
+
+        return set;
     }
 
-    private static List<long> ExecutePage(SqliteConnection connection, string query, int limit)
+    private static List<long> ExecutePage(SqliteConnection connection, string query)
     {
         using var command = connection.CreateCommand();
         command.CommandText = """
@@ -377,7 +270,7 @@ public static class ContentQueryBenchmark
              LIMIT $limit;
             """;
         command.Add("$query", query);
-        command.Add("$limit", limit);
+        command.Add("$limit", PageSize);
 
         var results = new List<long>();
         using var reader = command.ExecuteReader();
@@ -390,11 +283,461 @@ public static class ContentQueryBenchmark
         return results;
     }
 
-    private static long Scalar(SqliteConnection connection, string sql)
+    private static OwnFragments MeasureOwnFragments(
+        SqliteConnection connection,
+        ContentQuerySpec spec,
+        int runs,
+        int warmup,
+        CancellationToken cancellationToken,
+        List<string> issues)
+    {
+        for (var index = 0; index < warmup; index++)
+        {
+            var page = ExecutePage(connection, spec.FtsQuery);
+            ReadOwnFragments(connection, page, spec);
+        }
+
+        var totals = new List<double>(runs);
+        var read = new List<double>(runs);
+        var decompress = new List<double>(runs);
+        var select = new List<double>(runs);
+        var documents = 0;
+        var verified = 0;
+        var failures = new List<string>();
+
+        for (var index = 0; index < runs; index++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var watch = Stopwatch.StartNew();
+            var page = ExecutePage(connection, spec.FtsQuery);
+            var readTicks = 0L;
+            var decompressTicks = 0L;
+            var selectTicks = 0L;
+            var built = new List<(long Seq, IReadOnlyList<SnippetFragment> Fragments)>();
+
+            foreach (var seq in page)
+            {
+                var readWatch = Stopwatch.StartNew();
+                var blob = ReadCompressedText(connection, seq);
+                readWatch.Stop();
+                readTicks += readWatch.ElapsedTicks;
+                var inflateWatch = Stopwatch.StartNew();
+                var text = ContentCompression.Decompress(blob);
+                inflateWatch.Stop();
+                decompressTicks += inflateWatch.ElapsedTicks;
+
+                var buildWatch = Stopwatch.StartNew();
+                var fragments = ContentText.BuildSnippets(text, spec);
+                buildWatch.Stop();
+                selectTicks += buildWatch.ElapsedTicks;
+                built.Add((seq, fragments));
+            }
+
+            watch.Stop();
+            totals.Add(watch.Elapsed.TotalMilliseconds);
+            read.Add(TimeSpan.FromTicks(readTicks).TotalMilliseconds);
+            decompress.Add(TimeSpan.FromTicks(decompressTicks).TotalMilliseconds);
+            select.Add(TimeSpan.FromTicks(selectTicks).TotalMilliseconds);
+
+            // La verificación es parte del banco, no del costo de producción.
+            if (index != 0)
+            {
+                continue;
+            }
+
+            foreach (var (seq, fragments) in built)
+            {
+                documents++;
+
+                if (ContentText.VerifyFragments(fragments, spec))
+                {
+                    verified++;
+                }
+                else
+                {
+                    failures.Add($"seq {seq}: fragmento no contiene la coincidencia esperada.");
+                }
+            }
+        }
+
+        foreach (var failure in failures)
+        {
+            issues.Add($"D1 / {spec.Label}: {failure}");
+        }
+
+        var (p50, p95) = Percentiles(totals);
+        var (r50, r95) = Percentiles(read);
+        var (d50, d95) = Percentiles(decompress);
+        var (s50, s95) = Percentiles(select);
+        return new OwnFragments(p50, p95, r50, r95, d50, d95, s50, s95, documents, verified, failures);
+    }
+
+    private static void ReadOwnFragments(SqliteConnection connection, IReadOnlyList<long> page, ContentQuerySpec spec)
+    {
+        foreach (var seq in page)
+        {
+            var text = ContentCompression.Decompress(ReadCompressedText(connection, seq));
+            _ = ContentText.BuildSnippets(text, spec);
+        }
+    }
+
+    private static NativeFragments MeasureNativeFragments(
+        SqliteConnection connection,
+        ContentQuerySpec spec,
+        ContentBaseKind kind,
+        int runs,
+        int warmup,
+        CancellationToken cancellationToken,
+        List<string> issues)
+    {
+        if (spec.Kind is ContentQueryKind.Phrase or ContentQueryKind.MultiWord)
+        {
+            return MeasureSqlSelection(connection, spec, kind, runs, warmup, cancellationToken, issues);
+        }
+
+        for (var index = 0; index < warmup; index++)
+        {
+            _ = ExecuteNativeSnippets(connection, spec);
+        }
+
+        var inflateBefore = ContentCompression.InflateCalls;
+        var totals = new List<double>(runs);
+        var documents = 0;
+        var verified = 0;
+        var failures = new List<string>();
+
+        for (var index = 0; index < runs; index++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var watch = Stopwatch.StartNew();
+            var rows = ExecuteNativeSnippets(connection, spec);
+            watch.Stop();
+            totals.Add(watch.Elapsed.TotalMilliseconds);
+
+            if (index != 0)
+            {
+                continue;
+            }
+
+            documents = rows.Count;
+
+            foreach (var (seq, snippet) in rows)
+            {
+                if (VerifyNative(snippet, spec))
+                {
+                    verified++;
+                }
+                else
+                {
+                    var cleaned = snippet.Replace("\u0001", string.Empty, StringComparison.Ordinal)
+                        .Replace("\u0002", string.Empty, StringComparison.Ordinal);
+                    failures.Add($"seq {seq}: el fragmento nativo no muestra la coincidencia. «{cleaned}»");
+                }
+            }
+        }
+
+        var inflateCalls = ContentCompression.InflateCalls - inflateBefore;
+
+        foreach (var failure in failures)
+        {
+            issues.Add($"{kind} / {spec.Label}: {failure}");
+        }
+
+        var (p50, p95) = Percentiles(totals);
+        return new NativeFragments(
+            p50,
+            p95,
+            documents,
+            verified,
+            failures,
+            (int)Math.Max(0, inflateCalls / Math.Max(1, runs)));
+    }
+
+    /// <summary>
+    /// Para frase y varios términos, snippet() no garantiza una ventana que
+    /// contenga todos los términos. Se lee el texto desde la vista (o desde la
+    /// tabla en B) y se elige la ventana con el mismo criterio que D1.
+    /// </summary>
+    private static NativeFragments MeasureSqlSelection(
+        SqliteConnection connection,
+        ContentQuerySpec spec,
+        ContentBaseKind kind,
+        int runs,
+        int warmup,
+        CancellationToken cancellationToken,
+        List<string> issues)
+    {
+        for (var index = 0; index < warmup; index++)
+        {
+            _ = ExecuteSelectionRows(connection, spec, kind);
+        }
+
+        var inflateBefore = ContentCompression.InflateCalls;
+        var totals = new List<double>(runs);
+        var documents = 0;
+        var verified = 0;
+        var failures = new List<string>();
+
+        for (var index = 0; index < runs; index++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var watch = Stopwatch.StartNew();
+            var rows = ExecuteSelectionRows(connection, spec, kind);
+            var built = new List<(long Seq, IReadOnlyList<SnippetFragment> Fragments)>();
+
+            foreach (var (seq, text) in rows)
+            {
+                built.Add((seq, ContentText.BuildSnippets(text, spec)));
+            }
+
+            watch.Stop();
+            totals.Add(watch.Elapsed.TotalMilliseconds);
+
+            if (index != 0)
+            {
+                continue;
+            }
+
+            foreach (var (seq, fragments) in built)
+            {
+                documents++;
+
+                if (ContentText.VerifyFragments(fragments, spec))
+                {
+                    verified++;
+                }
+                else
+                {
+                    failures.Add($"seq {seq}: la ventana elegida no contiene la coincidencia esperada.");
+                }
+            }
+        }
+
+        var inflateCalls = ContentCompression.InflateCalls - inflateBefore;
+
+        foreach (var failure in failures)
+        {
+            issues.Add($"{kind} / {spec.Label}: {failure}");
+        }
+
+        var (p50, p95) = Percentiles(totals);
+        return new NativeFragments(
+            p50,
+            p95,
+            documents,
+            verified,
+            failures,
+            (int)Math.Max(0, inflateCalls / Math.Max(1, runs)));
+    }
+
+    private static List<(long Seq, string Text)> ExecuteSelectionRows(
+        SqliteConnection connection,
+        ContentQuerySpec spec,
+        ContentBaseKind kind)
     {
         using var command = connection.CreateCommand();
-        command.CommandText = sql;
-        return Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture);
+        command.CommandText = kind == ContentBaseKind.D2_CompressedView
+            ? """
+                SELECT d.seq, t.text
+                  FROM docs_fts
+                  JOIN documents d ON d.seq = docs_fts.rowid
+                  JOIN documents_text t ON t.seq = d.seq
+                 WHERE docs_fts MATCH $query
+                 ORDER BY rank
+                 LIMIT $limit;
+                """
+            : """
+                SELECT d.seq, d.text
+                  FROM docs_fts
+                  JOIN documents d ON d.seq = docs_fts.rowid
+                 WHERE docs_fts MATCH $query
+                 ORDER BY rank
+                 LIMIT $limit;
+                """;
+        command.Add("$query", spec.FtsQuery);
+        command.Add("$limit", PageSize);
+
+        var rows = new List<(long, string)>();
+        using var reader = command.ExecuteReader();
+
+        while (reader.Read())
+        {
+            rows.Add((reader.GetInt64(0), reader.GetString(1)));
+        }
+
+        return rows;
+    }
+
+    private static List<(long Seq, string Snippet)> ExecuteNativeSnippets(
+        SqliteConnection connection,
+        ContentQuerySpec spec)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT d.seq, snippet(docs_fts, 0, $open, $close, '…', 24)
+              FROM docs_fts
+              JOIN documents d ON d.seq = docs_fts.rowid
+             WHERE docs_fts MATCH $query
+             ORDER BY rank
+             LIMIT $limit;
+            """;
+        command.Add("$query", spec.FtsQuery);
+        command.Add("$open", "\u0001");
+        command.Add("$close", "\u0002");
+        command.Add("$limit", PageSize);
+
+        var rows = new List<(long, string)>();
+        using var reader = command.ExecuteReader();
+
+        while (reader.Read())
+        {
+            rows.Add((reader.GetInt64(0), reader.IsDBNull(1) ? string.Empty : reader.GetString(1)));
+        }
+
+        return rows;
+    }
+
+    private static bool VerifyNative(string snippet, ContentQuerySpec spec)
+    {
+        var clean = snippet.Replace("\u0001", string.Empty, StringComparison.Ordinal)
+            .Replace("\u0002", string.Empty, StringComparison.Ordinal);
+
+        if (spec.Kind == ContentQueryKind.Substring)
+        {
+            return ContentText.FoldCase(clean).Contains(spec.Substring ?? string.Empty, StringComparison.Ordinal);
+        }
+
+        if (spec.Kind == ContentQueryKind.Phrase)
+        {
+            return ContentText.VerifyFragments(
+                new[] { new SnippetFragment(clean, Array.Empty<Itarsh.Core.Text.TextMatch>()) },
+                spec);
+        }
+
+        if (spec.Kind == ContentQueryKind.MultiWord)
+        {
+            return spec.Terms.Any(term => ContentText.ContainsToken(clean, term, prefix: false));
+        }
+
+        return ContentText.VerifyFragments(
+            new[] { new SnippetFragment(clean, Array.Empty<Itarsh.Core.Text.TextMatch>()) },
+            spec);
+    }
+
+    private static NativeCheck CheckNativeHighlight(
+        SqliteConnection connection,
+        IReadOnlyList<PlannedQuery> plan,
+        List<string> issues)
+    {
+        var spec = plan.First(item => item.Spec.Label == "Palabra frecuente").Spec;
+
+        try
+        {
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT d.seq, highlight(docs_fts, 0, $open, $close)
+                  FROM docs_fts
+                  JOIN documents d ON d.seq = docs_fts.rowid
+                 WHERE docs_fts MATCH $query
+                 ORDER BY rank
+                 LIMIT 1;
+                """;
+            command.Add("$query", spec.FtsQuery);
+            command.Add("$open", "\u0001");
+            command.Add("$close", "\u0002");
+            using var reader = command.ExecuteReader();
+
+            if (!reader.Read())
+            {
+                return new NativeCheck("D2", false, "highlight() no devolvió resultados.");
+            }
+
+            var seq = reader.GetInt64(0);
+            var highlighted = reader.GetString(1);
+            var clean = highlighted.Replace("\u0001", string.Empty, StringComparison.Ordinal)
+                .Replace("\u0002", string.Empty, StringComparison.Ordinal);
+            var stored = ContentCompression.Decompress(
+                ReadCompressedText(connection, seq));
+
+            var ok = clean.Equals(stored, StringComparison.Ordinal)
+                && highlighted.Contains('\u0001');
+
+            var detail = $"limpio={clean.Length}, guardado={stored.Length}";
+
+            if (!ok)
+            {
+                var limit = Math.Min(clean.Length, stored.Length);
+                var difference = -1;
+
+                for (var index = 0; index < limit; index++)
+                {
+                    if (clean[index] != stored[index])
+                    {
+                        difference = index;
+                        break;
+                    }
+                }
+
+                detail += $", primera_diferencia={difference}";
+
+                if (difference >= 0)
+                {
+                    var start = Math.Max(0, difference - 20);
+                    detail += $", limpio=«{clean.Substring(start, Math.Min(60, clean.Length - start))}»" +
+                        $", guardado=«{stored.Substring(start, Math.Min(60, stored.Length - start))}»";
+                }
+            }
+
+            var message = ok
+                ? "highlight() devuelve el texto completo desde la vista y marca la coincidencia."
+                : $"highlight() no coincide con el texto comprimido ({detail}).";
+
+            if (!ok)
+            {
+                issues.Add($"D2 / highlight: {message}");
+            }
+
+            return new NativeCheck("D2", ok, message);
+        }
+        catch (SqliteException exception)
+        {
+            issues.Add($"D2 / highlight: {exception.Message}");
+            return new NativeCheck("D2", false, exception.Message);
+        }
+    }
+
+    private static byte[] ReadCompressedText(SqliteConnection connection, long seq)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT text_zlib FROM documents WHERE seq = $seq;";
+        command.Add("$seq", seq);
+        return (byte[])(command.ExecuteScalar()
+            ?? throw new InvalidOperationException($"No se encontró texto comprimido para seq {seq}."));
+    }
+
+    private static List<double> Measure(
+        Action action,
+        int runs,
+        int warmup,
+        CancellationToken cancellationToken)
+    {
+        for (var index = 0; index < warmup; index++)
+        {
+            action();
+        }
+
+        var times = new List<double>(runs);
+
+        for (var index = 0; index < runs; index++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var watch = Stopwatch.StartNew();
+            action();
+            watch.Stop();
+            times.Add(watch.Elapsed.TotalMilliseconds);
+        }
+
+        return times;
     }
 
     private static (double P50, double P95) Percentiles(List<double> values)
@@ -410,207 +753,24 @@ public static class ContentQueryBenchmark
         return (p50, p95);
     }
 
-    private static string Quote(string value) => $"\"{value.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
+    private sealed record OwnFragments(
+        double P50,
+        double P95,
+        double ReadP50,
+        double ReadP95,
+        double DecompressP50,
+        double DecompressP95,
+        double SelectP50,
+        double SelectP95,
+        int Documents,
+        int Verified,
+        IReadOnlyList<string> Failures);
 
-    private sealed class Analysis
-    {
-        private readonly string[] _folded;
-        private readonly HashSet<string>[] _words;
-        private readonly string[][] _tokens;
-        private readonly Dictionary<string, int> _documentFrequency;
-
-        public Analysis(IReadOnlyList<ExtractedContent> documents)
-        {
-            _folded = new string[documents.Count];
-            _words = new HashSet<string>[documents.Count];
-            _tokens = new string[documents.Count][];
-            _documentFrequency = new Dictionary<string, int>(StringComparer.Ordinal);
-
-            for (var index = 0; index < documents.Count; index++)
-            {
-                var folded = SearchText.Fold(documents[index].Text);
-                var tokens = WordPattern.Matches(folded)
-                    .Select(match => match.Value)
-                    .ToArray();
-
-                _folded[index] = folded;
-                _tokens[index] = tokens;
-                _words[index] = tokens.ToHashSet(StringComparer.Ordinal);
-
-                foreach (var word in _words[index])
-                {
-                    _documentFrequency[word] = _documentFrequency.GetValueOrDefault(word) + 1;
-                }
-            }
-        }
-
-        public IReadOnlyList<ContentQuerySpec> BuildQueries()
-        {
-            var specs = new List<ContentQuerySpec>();
-            var selectable = _documentFrequency
-                .Where(pair => pair.Key.Length >= 4)
-                .OrderByDescending(pair => pair.Value)
-                .ThenBy(pair => pair.Key, StringComparer.Ordinal)
-                .ToArray();
-
-            if (selectable.Length == 0)
-            {
-                return specs;
-            }
-
-            var frequent = selectable[0].Key;
-            var rare = selectable
-                .OrderBy(pair => pair.Value)
-                .ThenBy(pair => pair.Key, StringComparer.Ordinal)
-                .FirstOrDefault(pair => pair.Key != frequent)
-                .Key;
-
-            specs.Add(new ContentQuerySpec(
-                "Palabra frecuente",
-                ContentQueryKind.Word,
-                [frequent],
-                null,
-                Quote(frequent)));
-
-            if (!string.IsNullOrEmpty(rare))
-            {
-                specs.Add(new ContentQuerySpec(
-                    "Palabra poco frecuente",
-                    ContentQueryKind.Word,
-                    [rare],
-                    null,
-                    Quote(rare)));
-            }
-
-            var multi = FindPair((left, right) => true);
-
-            if (multi is { } pair)
-            {
-                specs.Add(new ContentQuerySpec(
-                    "Varias palabras",
-                    ContentQueryKind.MultiWord,
-                    [pair.Left, pair.Right],
-                    null,
-                    $"{Quote(pair.Left)} AND {Quote(pair.Right)}"));
-            }
-
-            var phrase = FindAdjacentPair();
-
-            if (phrase is { } adjacent)
-            {
-                specs.Add(new ContentQuerySpec(
-                    "Frase",
-                    ContentQueryKind.Phrase,
-                    [adjacent.Left, adjacent.Right],
-                    null,
-                    Quote($"{adjacent.Left} {adjacent.Right}")));
-            }
-
-            if (frequent.Length >= 4)
-            {
-                var start = frequent.Length >= 5 ? 1 : 0;
-                var substring = frequent.Substring(start, 3);
-                specs.Add(new ContentQuerySpec(
-                    "Subcadena",
-                    ContentQueryKind.Substring,
-                    [substring],
-                    substring,
-                    Quote(substring)));
-            }
-
-            return specs;
-        }
-
-        public int ExpectedCount(ContentQuerySpec spec, ContentBaseKind kind)
-        {
-            var trigram = kind == ContentBaseKind.E_TextTrigram;
-            var count = 0;
-
-            for (var index = 0; index < _folded.Length; index++)
-            {
-                var matches = spec.Kind switch
-                {
-                    ContentQueryKind.Word => trigram
-                        ? _folded[index].Contains(spec.Terms[0], StringComparison.Ordinal)
-                        : _words[index].Contains(spec.Terms[0]),
-                    ContentQueryKind.MultiWord => spec.Terms.All(term => trigram
-                        ? _folded[index].Contains(term, StringComparison.Ordinal)
-                        : _words[index].Contains(term)),
-                    ContentQueryKind.Phrase => trigram
-                        ? _folded[index].Contains(string.Join(' ', spec.Terms), StringComparison.Ordinal)
-                        : ContainsAdjacent(_tokens[index], spec.Terms[0], spec.Terms[1]),
-                    ContentQueryKind.Substring => _folded[index].Contains(spec.Substring!, StringComparison.Ordinal),
-                    _ => false
-                };
-
-                if (matches)
-                {
-                    count++;
-                }
-            }
-
-            return count;
-        }
-
-        private (string Left, string Right)? FindPair(Func<string, string, bool> predicate)
-        {
-            foreach (var tokenList in _tokens)
-            {
-                var candidates = tokenList
-                    .Where(token => token.Length >= 3)
-                    .Distinct(StringComparer.Ordinal)
-                    .OrderByDescending(token => _documentFrequency.GetValueOrDefault(token))
-                    .ThenBy(token => token, StringComparer.Ordinal)
-                    .ToArray();
-
-                for (var left = 0; left < candidates.Length; left++)
-                {
-                    for (var right = left + 1; right < candidates.Length; right++)
-                    {
-                        if (predicate(candidates[left], candidates[right]))
-                        {
-                            return (candidates[left], candidates[right]);
-                        }
-                    }
-                }
-            }
-
-            return null;
-        }
-
-        private (string Left, string Right)? FindAdjacentPair()
-        {
-            for (var documentIndex = 0; documentIndex < _tokens.Length; documentIndex++)
-            {
-                var tokenList = _tokens[documentIndex];
-
-                for (var index = 0; index + 1 < tokenList.Length; index++)
-                {
-                    if (tokenList[index].Length >= 3
-                        && tokenList[index + 1].Length >= 3
-                        && _folded[documentIndex].Contains(
-                            $"{tokenList[index]} {tokenList[index + 1]}",
-                            StringComparison.Ordinal))
-                    {
-                        return (tokenList[index], tokenList[index + 1]);
-                    }
-                }
-            }
-
-            return null;
-        }
-
-        private static bool ContainsAdjacent(IReadOnlyList<string> tokens, string left, string right)
-        {
-            for (var index = 0; index + 1 < tokens.Count; index++)
-            {
-                if (tokens[index] == left && tokens[index + 1] == right)
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-    }
+    private sealed record NativeFragments(
+        double P50,
+        double P95,
+        int Documents,
+        int Verified,
+        IReadOnlyList<string> Failures,
+        int InflateCallsPerRun);
 }
