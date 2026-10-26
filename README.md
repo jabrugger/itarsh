@@ -10,7 +10,7 @@ TeleVault descarga. NomiFix organiza. Itarsh encuentra.
 
 Primera versión con correcciones de identidad y uso: el catálogo distingue archivos iguales salvo acentos, recupera archivos que reaparecen, no inventa renombrados por tamaño y fecha, permite recorrer todos los resultados y busca en todas las carpetas por defecto.
 
-Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 2 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. También se completa la interfaz básica: quitar raíces, cancelar escaneos, exclusiones por raíz y resaltado de coincidencias. La suite tiene 145 pruebas.
+Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 2 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. También se completa la interfaz básica: quitar raíces, cancelar escaneos, exclusiones por raíz y resaltado de coincidencias. La suite tiene 150 pruebas.
 
 ## Requisitos
 
@@ -237,13 +237,19 @@ No se mide caché del sistema operativo realmente fría: abrir una conexión nue
 **Flujo**
 
 1. El escaneo confirma archivos nuevos o modificados y encola sólo `.epub` y `.pdf`.
-2. El Worker toma un trabajo, extrae fuera de la transacción de escritura, comprime Brotli q5 y confirma texto, índice, versión y estado en una transacción corta.
+2. El Worker toma un trabajo, extrae fuera de la transacción de escritura, comprime Brotli q5, verifica el texto comprimido sin materializar una segunda copia y confirma texto, índice, versión y estado en una transacción corta.
 3. La búsqueda por nombres/rutas sigue usando el índice trigram actual. La búsqueda por contenido usa FTS5 por palabras con posiciones, una vista externa y `itarsh_inflate_brotli`.
 4. La primera página de contenido se muestra sin fragmentos; los fragmentos se cargan después, sólo para esa página.
 
 **Cola persistente**
 
-Estados: `pending`, `processing`, `completed`, `failed`. La clave es `(file_id, content_version, extractor_version)`. Al iniciar, los trabajos `processing` vuelven a `pending` y recuperan el intento consumido. Una interrupción voluntaria también devuelve el trabajo a `pending` sin gastar reintentos. Los errores transitorios se reintentan con backoff hasta tres intentos; los archivos inválidos, sin texto, limitados o cifrados quedan terminales y no se reintentan indefinidamente. Antes y después de extraer se comparan tamaño y fecha del archivo; si cambió, no se publica el resultado. Los errores al consultar la cola se reintentan con una demora y se muestran en el estado de indexación. `content_queue` y `file_content` se eliminan en cascada al quitar una raíz. Los archivos ausentes o excluidos no aparecen en resultados de contenido, pero conservan su texto si la raíz se desconecta.
+Estados: `pending`, `processing`, `completed`, `failed`. La clave es `(file_id, content_version, extractor_version)`. Al iniciar, los trabajos `processing` vuelven a `pending` y recuperan el intento consumido. Una interrupción voluntaria también devuelve el trabajo a `pending` sin gastar reintentos. Los errores transitorios se reintentan con backoff hasta tres intentos; los archivos inválidos, sin texto, limitados o cifrados quedan terminales y no se reintentan indefinidamente. Antes y después de extraer se comparan tamaño y fecha del archivo. Un archivo cambiado descarta el resultado y queda pendiente de un nuevo escaneo. Un archivo temporalmente inaccesible (disco desconectado, archivo bloqueado o ruta que dejó de existir) vuelve a `pending` sin consumir reintentos y se reintenta tras una espera; si reaparece sin cambios, se indexa sin reescanear. Los errores al consultar la cola se reintentan con una demora y se muestran en el estado de indexación. `content_queue` y `file_content` se eliminan en cascada al quitar una raíz. Los archivos ausentes o excluidos no aparecen en resultados de contenido, pero conservan su texto si la raíz se desconecta.
+
+**Medición por documento**
+
+`ContentWorker` registra una `ContentWorkMeasurement` por trabajo con tiempos de extracción, compresión, verificación y publicación, y muestras de working set, memoria privada, heap administrado y bytes asignados antes de cada etapa. `RecentMeasurements` conserva las últimas 4.096 mediciones; no se persisten. Los valores son lecturas del proceso completo, no de un documento aislado: sirven para ubicar el documento y la etapa que concentran el consumo, no como un pico exacto por archivo.
+
+La verificación de compresión compara el Brotli descomprimido contra los bytes UTF-8 originales en bloques de 64 KiB. No crea una segunda copia completa del texto y mantiene la comprobación de integridad.
 
 **Versionado**
 

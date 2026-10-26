@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Text;
 using Itarsh.Core.Content;
 using Itarsh.Core.Search;
 using Itarsh.Infrastructure.Content;
@@ -11,6 +13,13 @@ public sealed record ContentWorkerOptions
     public int MaxConcurrency { get; init; } = 1;
     public int MaxAttempts { get; init; } = 3;
     public TimeSpan PollInterval { get; init; } = TimeSpan.FromMilliseconds(400);
+
+    /// <summary>
+    /// Espera antes de reintentar un archivo que estaba inaccesible. No consume
+    /// el presupuesto de errores; sólo evita consultar la cola en un bucle.
+    /// </summary>
+    public TimeSpan UnavailableRetryDelay { get; init; } = TimeSpan.FromSeconds(10);
+
     public ContentLimits Limits { get; init; } = new();
 }
 
@@ -20,10 +29,15 @@ public sealed record ContentWorkerOptions
 /// </summary>
 public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
 {
+    private const int MaxMeasurements = 4096;
+
     private readonly IContentQueueStore _queue;
     private readonly IContentExtractor _extractor;
     private readonly ContentWorkerOptions _options;
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly Process _process = Process.GetCurrentProcess();
+    private readonly object _measurementsGate = new();
+    private readonly Queue<ContentWorkMeasurement> _measurements = new();
     private Task[] _workers = Array.Empty<Task>();
     private volatile bool _paused;
     private bool _started;
@@ -47,7 +61,21 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
 
     public int ActiveJobs => Volatile.Read(ref _active);
 
+    /// <summary>Últimas mediciones por documento, acotadas para no crecer sin límite.</summary>
+    public IReadOnlyList<ContentWorkMeasurement> RecentMeasurements
+    {
+        get
+        {
+            lock (_measurementsGate)
+            {
+                return _measurements.ToArray();
+            }
+        }
+    }
+
     public event EventHandler? StatusChanged;
+
+    public event EventHandler<ContentWorkMeasurement>? MeasurementRecorded;
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {
@@ -87,6 +115,7 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
         if (!_started)
         {
             _lifetime.Dispose();
+            _process.Dispose();
             return;
         }
 
@@ -107,6 +136,7 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
         await _queue.ReleaseProcessingAsync(CancellationToken.None).ConfigureAwait(false);
         await _queue.CheckpointAsync(CancellationToken.None).ConfigureAwait(false);
         _lifetime.Dispose();
+        _process.Dispose();
     }
 
     private async Task LoopAsync(CancellationToken cancellationToken)
@@ -178,11 +208,23 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
 
     private async Task ProcessAsync(ContentQueueJob job, CancellationToken cancellationToken)
     {
-        if (!IsUnchanged(job))
+        var before = SampleMemory();
+        var availability = Inspect(job);
+
+        if (availability == FileAvailability.Unavailable)
+        {
+            await DeferUnavailableAsync(
+                job,
+                "El archivo no está disponible en este momento; se reintentará sin consumir intentos.")
+                .ConfigureAwait(false);
+            return;
+        }
+
+        if (availability == FileAvailability.Changed)
         {
             await _queue.DeferAsync(
                 job,
-                "El archivo cambió o no está disponible desde el escaneo; requiere un nuevo escaneo.",
+                "El archivo cambió desde el escaneo; requiere un nuevo escaneo.",
                 retry: false,
                 _options.MaxAttempts,
                 CancellationToken.None).ConfigureAwait(false);
@@ -190,6 +232,7 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
         }
 
         ContentExtractionResult result;
+        var extractWatch = Stopwatch.StartNew();
 
         try
         {
@@ -205,12 +248,17 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
                 CancellationToken.None).ConfigureAwait(false);
             return;
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        catch (IOException exception)
+        {
+            await DeferUnavailableAsync(job, exception.Message).ConfigureAwait(false);
+            return;
+        }
+        catch (UnauthorizedAccessException exception)
         {
             await _queue.DeferAsync(
                 job,
                 exception.Message,
-                retry: true,
+                retry: false,
                 _options.MaxAttempts,
                 CancellationToken.None).ConfigureAwait(false);
             return;
@@ -226,21 +274,63 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
             return;
         }
 
+        extractWatch.Stop();
+        var afterExtract = SampleMemory();
+
+        if (result.Status == ContentExtractionStatus.Unavailable)
+        {
+            await DeferUnavailableAsync(
+                job,
+                string.IsNullOrWhiteSpace(result.Message)
+                    ? "El archivo no está disponible en este momento; se reintentará."
+                    : result.Message).ConfigureAwait(false);
+
+            RecordMeasurement(
+                job,
+                result,
+                compressed: null,
+                before,
+                afterExtract,
+                afterExtract,
+                afterExtract,
+                afterExtract,
+                extractWatch.Elapsed,
+                TimeSpan.Zero,
+                TimeSpan.Zero,
+                TimeSpan.Zero);
+            return;
+        }
+
         byte[]? compressed = null;
+        var compressTime = TimeSpan.Zero;
+        var verifyTime = TimeSpan.Zero;
+        var afterCompress = afterExtract;
+        var afterVerify = afterExtract;
 
         if (result.Status == ContentExtractionStatus.Processed && result.Content is { } content)
         {
             try
             {
+                var compressWatch = Stopwatch.StartNew();
+                var utf8 = Encoding.UTF8.GetBytes(content.Text);
+
                 compressed = await Task.Run(
-                    () => ContentCompression.CompressBrotli(
-                        System.Text.Encoding.UTF8.GetBytes(content.Text),
-                        5),
+                    () => ContentCompression.CompressBrotli(utf8, 5),
                     cancellationToken).ConfigureAwait(false);
 
-                var restored = ContentCompression.DecompressBrotliText(compressed);
+                compressWatch.Stop();
+                compressTime = compressWatch.Elapsed;
+                afterCompress = SampleMemory();
 
-                if (!string.Equals(restored, content.Text, StringComparison.Ordinal))
+                var verifyWatch = Stopwatch.StartNew();
+                var verified = await Task.Run(
+                    () => ContentCompression.VerifyBrotli(compressed, utf8),
+                    cancellationToken).ConfigureAwait(false);
+                verifyWatch.Stop();
+                verifyTime = verifyWatch.Elapsed;
+                afterVerify = SampleMemory();
+
+                if (!verified)
                 {
                     throw new InvalidOperationException("La compresión no preservó el texto extraído.");
                 }
@@ -265,7 +355,32 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
             }
         }
 
-        if (!IsUnchanged(job))
+        availability = Inspect(job);
+
+        if (availability == FileAvailability.Unavailable)
+        {
+            await DeferUnavailableAsync(
+                job,
+                "El archivo dejó de estar disponible durante la extracción; se reintentará sin consumir intentos.")
+                .ConfigureAwait(false);
+
+            RecordMeasurement(
+                job,
+                result,
+                compressed,
+                before,
+                afterExtract,
+                afterCompress,
+                afterVerify,
+                afterVerify,
+                extractWatch.Elapsed,
+                compressTime,
+                verifyTime,
+                TimeSpan.Zero);
+            return;
+        }
+
+        if (availability == FileAvailability.Changed)
         {
             await _queue.DeferAsync(
                 job,
@@ -276,15 +391,110 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
             return;
         }
 
+        var publishWatch = Stopwatch.StartNew();
         await _queue.CompleteAsync(job, result, compressed, CancellationToken.None).ConfigureAwait(false);
+        publishWatch.Stop();
+        var afterPublish = SampleMemory();
+
+        RecordMeasurement(
+            job,
+            result,
+            compressed,
+            before,
+            afterExtract,
+            afterCompress,
+            afterVerify,
+            afterPublish,
+            extractWatch.Elapsed,
+            compressTime,
+            verifyTime,
+            publishWatch.Elapsed);
     }
 
-    private static bool IsUnchanged(ContentQueueJob job)
+    private Task DeferUnavailableAsync(ContentQueueJob job, string reason) =>
+        _queue.DeferUnavailableAsync(
+            job,
+            reason,
+            _options.UnavailableRetryDelay,
+            CancellationToken.None);
+
+    private void RecordMeasurement(
+        ContentQueueJob job,
+        ContentExtractionResult result,
+        byte[]? compressed,
+        ContentMemorySample before,
+        ContentMemorySample afterExtract,
+        ContentMemorySample afterCompress,
+        ContentMemorySample afterVerify,
+        ContentMemorySample afterPublish,
+        TimeSpan extractTime,
+        TimeSpan compressTime,
+        TimeSpan verifyTime,
+        TimeSpan publishTime)
     {
-        var file = new FileInfo(job.FullPath);
-        return file.Exists
-            && file.Length == job.SizeBytes
-            && file.LastWriteTimeUtc.Ticks == job.ModifiedTicks;
+        var measurement = new ContentWorkMeasurement(
+            job.FileId,
+            job.Extension,
+            result.OriginalBytes > 0 ? result.OriginalBytes : job.SizeBytes,
+            result.Content?.TextBytes ?? 0,
+            compressed?.LongLength ?? 0,
+            result.Status,
+            extractTime,
+            compressTime,
+            verifyTime,
+            publishTime,
+            before,
+            afterExtract,
+            afterCompress,
+            afterVerify,
+            afterPublish);
+
+        lock (_measurementsGate)
+        {
+            _measurements.Enqueue(measurement);
+
+            while (_measurements.Count > MaxMeasurements)
+            {
+                _measurements.Dequeue();
+            }
+        }
+
+        MeasurementRecorded?.Invoke(this, measurement);
+    }
+
+    private ContentMemorySample SampleMemory()
+    {
+        _process.Refresh();
+
+        return new ContentMemorySample(
+            _process.WorkingSet64,
+            _process.PrivateMemorySize64,
+            GC.GetTotalMemory(forceFullCollection: false),
+            GC.GetTotalAllocatedBytes(precise: false));
+    }
+
+    private static FileAvailability Inspect(ContentQueueJob job)
+    {
+        try
+        {
+            var file = new FileInfo(job.FullPath);
+
+            if (!file.Exists)
+            {
+                return FileAvailability.Unavailable;
+            }
+
+            return file.Length == job.SizeBytes
+                && file.LastWriteTimeUtc.Ticks == job.ModifiedTicks
+                    ? FileAvailability.Unchanged
+                    : FileAvailability.Changed;
+        }
+        catch (Exception exception) when (exception is IOException
+            or UnauthorizedAccessException
+            or System.Security.SecurityException)
+        {
+            return FileAvailability.Unavailable;
+        }
     }
 
     private async Task CheckpointIfDueAsync(CancellationToken cancellationToken)
@@ -317,4 +527,11 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
     }
 
     private void RaiseStatusChanged() => StatusChanged?.Invoke(this, EventArgs.Empty);
+
+    private enum FileAvailability
+    {
+        Unchanged,
+        Changed,
+        Unavailable
+    }
 }

@@ -59,6 +59,9 @@ public static class EpubTextExtractor
         ContentExtractionResult NoText(string message) =>
             new(ContentExtractionStatus.NoText, path, ContentFormat.Epub, originalBytes, null, message, stopwatch.Elapsed, skipped);
 
+        ContentExtractionResult Unavailable(string message) =>
+            new(ContentExtractionStatus.Unavailable, path, ContentFormat.Epub, originalBytes, null, message, stopwatch.Elapsed, skipped);
+
         try
         {
             originalBytes = new FileInfo(path).Length;
@@ -326,8 +329,13 @@ public static class EpubTextExtractor
         {
             throw;
         }
-        catch (Exception exception) when (exception is IOException
-            or InvalidDataException
+        catch (Exception exception) when (exception is IOException)
+        {
+            // Disco desconectado, archivo bloqueado o ruta que dejó de existir:
+            // puede recuperarse sin intervención del usuario.
+            return Unavailable(exception.Message);
+        }
+        catch (Exception exception) when (exception is InvalidDataException
             or UnauthorizedAccessException
             or XmlException
             or NotSupportedException

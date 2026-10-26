@@ -48,6 +48,16 @@ public interface IContentQueueStore
         int maxAttempts,
         CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// El archivo no está disponible ahora. Vuelve a pendiente, no consume el
+    /// presupuesto de errores y se reintenta después de <paramref name="delay"/>.
+    /// </summary>
+    Task DeferUnavailableAsync(
+        ContentQueueJob job,
+        string reason,
+        TimeSpan delay,
+        CancellationToken cancellationToken = default);
+
     Task ReleaseAsync(
         ContentQueueJob job,
         string reason,

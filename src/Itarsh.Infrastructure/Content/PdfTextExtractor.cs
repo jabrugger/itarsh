@@ -28,6 +28,9 @@ public static class PdfTextExtractor
         ContentExtractionResult NoText(string message) =>
             new(ContentExtractionStatus.NoText, path, ContentFormat.Pdf, originalBytes, null, message, stopwatch.Elapsed, 0);
 
+        ContentExtractionResult Unavailable(string message) =>
+            new(ContentExtractionStatus.Unavailable, path, ContentFormat.Pdf, originalBytes, null, message, stopwatch.Elapsed, 0);
+
         try
         {
             originalBytes = new FileInfo(path).Length;
@@ -165,8 +168,13 @@ public static class PdfTextExtractor
         {
             throw;
         }
-        catch (Exception exception) when (exception is IOException
-            or UnauthorizedAccessException
+        catch (Exception exception) when (exception is IOException)
+        {
+            // Disco desconectado, archivo bloqueado o ruta que dejó de existir:
+            // puede recuperarse sin intervención del usuario.
+            return Unavailable(exception.Message);
+        }
+        catch (Exception exception) when (exception is UnauthorizedAccessException
             or InvalidDataException
             or NotSupportedException
             or ArgumentException

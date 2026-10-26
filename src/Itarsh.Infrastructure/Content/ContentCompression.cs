@@ -91,6 +91,39 @@ public static class ContentCompression
         Encoding.UTF8.GetString(DecompressBrotli(compressed));
 
     /// <summary>
+    /// Comprueba que el contenido Brotli coincide con los bytes esperados sin
+    /// materializar una segunda copia completa del texto. El búfer es fijo y
+    /// la comparación se hace bloque a bloque.
+    /// </summary>
+    public static bool VerifyBrotli(byte[] compressed, byte[] expected)
+    {
+        using var input = new MemoryStream(compressed);
+        using var brotli = new BrotliStream(input, CompressionMode.Decompress);
+        var buffer = new byte[64 * 1024];
+        var offset = 0;
+
+        while (true)
+        {
+            var read = brotli.Read(buffer, 0, buffer.Length);
+
+            if (read == 0)
+            {
+                break;
+            }
+
+            if (offset + read > expected.Length
+                || !expected.AsSpan(offset, read).SequenceEqual(buffer.AsSpan(0, read)))
+            {
+                return false;
+            }
+
+            offset += read;
+        }
+
+        return offset == expected.Length;
+    }
+
+    /// <summary>
     /// Divide bytes UTF-8 en bloques que terminan en un límite de carácter.
     /// Un byte de continuación tiene la forma 10xxxxxx.
     /// </summary>

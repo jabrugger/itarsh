@@ -12,7 +12,13 @@ public enum ContentExtractionStatus
     NoText,
     Limited,
     Encrypted,
-    Failed
+    Failed,
+
+    /// <summary>
+    /// No se pudo leer el archivo por una causa de acceso transitoria (por
+    /// ejemplo, un disco desconectado). No es un fallo definitivo del contenido.
+    /// </summary>
+    Unavailable
 }
 
 public sealed record ContentLimits

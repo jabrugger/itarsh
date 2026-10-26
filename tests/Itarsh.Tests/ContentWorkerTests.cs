@@ -466,6 +466,176 @@ public sealed class ContentWorkerTests
     }
 
     [Fact]
+    public async Task TemporarilyUnavailableFileRecoversWithoutRescan()
+    {
+        using var catalog = new TempCatalog();
+        var folder = catalog.CreateFolder("libros");
+        var path = Path.Combine(folder, "libro.epub");
+        WriteEpub(path, "contenido estable");
+
+        var service = CreateCatalog(catalog);
+        var root = await service.AddRootAsync(folder);
+        await service.ScanAsync(root.Id);
+
+        var queue = new SqliteContentQueueStore(catalog.Factory);
+        var extractor = new BlockingExtractor();
+        await using var worker = new ContentWorker(
+            queue,
+            extractor,
+            new ContentWorkerOptions
+            {
+                PollInterval = TimeSpan.FromMilliseconds(20),
+                UnavailableRetryDelay = TimeSpan.FromMilliseconds(50)
+            });
+        await worker.StartAsync();
+        await extractor.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var offline = path + ".offline";
+        File.Move(path, offline);
+        extractor.Release();
+        worker.Pause();
+
+        await WaitUntilAsync(
+            () => Task.FromResult(
+                Scalar(catalog.Factory, "SELECT COUNT(*) FROM content_queue WHERE state = 'pending';") == 1L),
+            TimeSpan.FromSeconds(10));
+
+        Assert.Equal(
+            0L,
+            Scalar(catalog.Factory, "SELECT COUNT(*) FROM content_queue WHERE state = 'failed';"));
+        Assert.Equal(0L, Scalar(catalog.Factory, "SELECT attempts FROM content_queue;"));
+
+        File.Move(offline, path);
+        worker.Resume();
+
+        await WaitUntilAsync(
+            async () => (await queue.GetStatusAsync()).Completed == 1,
+            TimeSpan.FromSeconds(10));
+
+        Assert.Equal(0, (await queue.GetStatusAsync()).Pending);
+        Assert.Equal(0, (await queue.GetStatusAsync()).LimitedOrFailed);
+        Assert.Equal(1L, Scalar(catalog.Factory, "SELECT attempts FROM content_queue;"));
+
+        var content = new SqliteContentSearchService(catalog.Factory);
+        Assert.Single((await content.SearchAsync(new ContentSearchQuery { Text = "viejo" })).Hits);
+    }
+
+    [Fact]
+    public async Task MissingFileStaysPendingUntilItReappears()
+    {
+        using var catalog = new TempCatalog();
+        var folder = catalog.CreateFolder("libros");
+        var path = Path.Combine(folder, "libro.epub");
+        WriteEpub(path, "contenido recuperable");
+
+        var service = CreateCatalog(catalog);
+        var root = await service.AddRootAsync(folder);
+        await service.ScanAsync(root.Id);
+
+        var offline = path + ".offline";
+        File.Move(path, offline);
+
+        var queue = new SqliteContentQueueStore(catalog.Factory);
+        await using var worker = new ContentWorker(
+            queue,
+            new ContentExtractor(),
+            new ContentWorkerOptions
+            {
+                PollInterval = TimeSpan.FromMilliseconds(20),
+                UnavailableRetryDelay = TimeSpan.FromSeconds(1)
+            });
+        await worker.StartAsync();
+
+        await WaitUntilAsync(
+            () => Task.FromResult(
+                Scalar(
+                    catalog.Factory,
+                    "SELECT COUNT(*) FROM content_queue WHERE state = 'pending' AND reason LIKE '%disponible%';") == 1L),
+            TimeSpan.FromSeconds(10));
+
+        Assert.Equal(
+            0L,
+            Scalar(catalog.Factory, "SELECT COUNT(*) FROM content_queue WHERE state = 'failed';"));
+        Assert.Equal(0L, Scalar(catalog.Factory, "SELECT attempts FROM content_queue;"));
+
+        File.Move(offline, path);
+
+        await WaitUntilAsync(
+            async () => (await queue.GetStatusAsync()).Completed == 1,
+            TimeSpan.FromSeconds(10));
+
+        Assert.Equal(0L, Scalar(catalog.Factory, "SELECT COUNT(*) FROM content_queue WHERE state = 'failed';"));
+        Assert.Equal(1L, Scalar(catalog.Factory, "SELECT attempts FROM content_queue;"));
+
+        var content = new SqliteContentSearchService(catalog.Factory);
+        Assert.Single((await content.SearchAsync(new ContentSearchQuery { Text = "recuperable" })).Hits);
+    }
+
+    [Fact]
+    public void MissingFileIsReportedAsUnavailable()
+    {
+        using var catalog = new TempCatalog();
+        var path = Path.Combine(catalog.CreateFolder("libros"), "ausente.epub");
+
+        var result = new ContentExtractor().Extract(path, new ContentLimits());
+
+        Assert.Equal(ContentExtractionStatus.Unavailable, result.Status);
+    }
+
+    [Fact]
+    public void BrotliVerificationComparesTheWholeText()
+    {
+        var bytes = Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("Añ📚 texto ", 4000)));
+        var compressed = ContentCompression.CompressBrotli(bytes, 5);
+
+        Assert.True(ContentCompression.VerifyBrotli(compressed, bytes));
+        Assert.False(ContentCompression.VerifyBrotli(compressed, bytes[..^1]));
+        Assert.False(ContentCompression.VerifyBrotli(compressed, bytes.Concat(new byte[] { 0 }).ToArray()));
+    }
+
+    [Fact]
+    public async Task WorkerRecordsMemoryAndTimePerDocumentAndStage()
+    {
+        using var catalog = new TempCatalog();
+        var folder = catalog.CreateFolder("libros");
+        WriteEpub(Path.Combine(folder, "libro.epub"), "texto medido");
+
+        var service = CreateCatalog(catalog);
+        var root = await service.AddRootAsync(folder);
+        await service.ScanAsync(root.Id);
+
+        var queue = new SqliteContentQueueStore(catalog.Factory);
+        await using var worker = new ContentWorker(
+            queue,
+            new ContentExtractor(),
+            new ContentWorkerOptions
+            {
+                PollInterval = TimeSpan.FromMilliseconds(20),
+                UnavailableRetryDelay = TimeSpan.FromMilliseconds(50)
+            });
+        await worker.StartAsync();
+
+        await WaitUntilAsync(
+            async () => (await queue.GetStatusAsync()).Completed == 1
+                && worker.RecentMeasurements.Count == 1,
+            TimeSpan.FromSeconds(10));
+
+        var measurement = Assert.Single(worker.RecentMeasurements);
+        Assert.Equal(ContentExtractionStatus.Processed, measurement.Status);
+        Assert.True(measurement.OriginalBytes > 0);
+        Assert.True(measurement.TextBytes > 0);
+        Assert.True(measurement.CompressedBytes > 0);
+        Assert.True(measurement.ExtractTime > TimeSpan.Zero);
+        Assert.True(measurement.CompressTime > TimeSpan.Zero);
+        Assert.True(measurement.VerifyTime > TimeSpan.Zero);
+        Assert.True(measurement.AfterExtract.AllocatedBytes > measurement.Before.AllocatedBytes);
+        Assert.True(measurement.PeakPrivateBytes >= measurement.Before.PrivateBytes);
+        Assert.Contains(
+            measurement.PeakStage,
+            new[] { "inicio", "extraccion", "compresion", "verificacion", "publicacion" });
+    }
+
+    [Fact]
     public async Task WorkerReportsQueueErrorsInsteadOfStoppingSilently()
     {
         var queue = new FaultingQueue();
@@ -625,6 +795,12 @@ internal sealed class FaultingQueue : IContentQueueStore
         string reason,
         bool retry,
         int maxAttempts,
+        CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+    public Task DeferUnavailableAsync(
+        ContentQueueJob job,
+        string reason,
+        TimeSpan delay,
         CancellationToken cancellationToken = default) => Task.CompletedTask;
 
     public Task ReleaseAsync(

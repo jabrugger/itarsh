@@ -305,6 +305,52 @@ public sealed class SqliteContentQueueStore : IContentQueueStore, IContentIndexS
         }
     }
 
+    /// <summary>
+    /// Archivo temporalmente inaccesible: no es un error del contenido. Vuelve
+    /// a pendiente, devuelve el intento consumido y espera sin gastar el
+    /// presupuesto de reintentos.
+    /// </summary>
+    public async Task DeferUnavailableAsync(
+        ContentQueueJob job,
+        string reason,
+        TimeSpan delay,
+        CancellationToken cancellationToken = default)
+    {
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            using var connection = _factory.Open();
+            using var command = connection.CreateCommand();
+            var now = DateTimeOffset.UtcNow;
+            var available = now + (delay > TimeSpan.Zero ? delay : TimeSpan.Zero);
+
+            command.CommandText = """
+                UPDATE content_queue
+                   SET state = 'pending',
+                       attempts = MAX(0, attempts - 1),
+                       available_utc = $available,
+                       reason = $reason,
+                       updated_utc = $now
+                 WHERE file_id = $id
+                   AND content_version = $version
+                   AND extractor_version = $extractor
+                   AND state = 'processing';
+                """;
+            command.Add("$available", SqliteValues.ToTicks(available));
+            command.Add("$reason", reason);
+            command.Add("$now", SqliteValues.ToTicks(now));
+            command.Add("$id", SqliteValues.Blob(job.FileId));
+            command.Add("$version", job.ContentVersion);
+            command.Add("$extractor", job.ExtractorVersion);
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
     /// <summary>Interrupción voluntaria: no consume el presupuesto de errores.</summary>
     public async Task ReleaseAsync(
         ContentQueueJob job,
@@ -470,6 +516,7 @@ internal static class ContentStates
         ContentExtractionStatus.NoText => "no_text",
         ContentExtractionStatus.Limited => "limited",
         ContentExtractionStatus.Encrypted => "encrypted",
+        ContentExtractionStatus.Unavailable => "failed",
         _ => "failed"
     };
 }
