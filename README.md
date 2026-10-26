@@ -10,7 +10,7 @@ TeleVault descarga. NomiFix organiza. Itarsh encuentra.
 
 Primera versión con correcciones de identidad y uso: el catálogo distingue archivos iguales salvo acentos, recupera archivos que reaparecen, no inventa renombrados por tamaño y fecha, permite recorrer todos los resultados y busca en todas las carpetas por defecto.
 
-Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 1 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. También se completa la interfaz básica: quitar raíces, cancelar escaneos, exclusiones por raíz y resaltado de coincidencias. La suite tiene 132 pruebas.
+Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 2 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. También se completa la interfaz básica: quitar raíces, cancelar escaneos, exclusiones por raíz y resaltado de coincidencias. La suite tiene 142 pruebas.
 
 ## Requisitos
 
@@ -41,10 +41,11 @@ dotnet run --project src/Itarsh.Desktop
 | `src/Itarsh.Core` | Modelo, contratos y casos de uso. Planificador de escaneos, sin dependencias de SQLite ni de WPF. |
 | `src/Itarsh.Infrastructure` | SQLite y FTS5, migraciones, enumeración del sistema de archivos, identidad nativa de Windows y consultas. |
 | `src/Itarsh.Desktop` | Aplicación WPF con MVVM: búsqueda, filtros, paginación, resultados virtualizados y acciones sobre archivos. |
+| `src/Itarsh.Worker` | Cola persistente, extracción EPUB/PDF y publicación transaccional de contenido. |
 | `tools/Itarsh.Bench` | Banco de pruebas de catálogo, consultas y paginación, con base temporal aislada. |
-| `tests/Itarsh.Tests` | Pruebas del planificador, del catálogo, de la búsqueda, del esquema y de la interfaz (view model). |
+| `tests/Itarsh.Tests` | Pruebas del planificador, del catálogo, de la búsqueda, del esquema, del Worker y de la interfaz (view model). |
 
-`Itarsh.Worker` (extracción en proceso auxiliar) todavía no existe.
+`src/Itarsh.Worker` hospeda la cola persistente y el procesamiento en segundo plano dentro de Desktop.
 
 ## Qué hace hoy
 
@@ -78,7 +79,7 @@ La búsqueda y la identidad usan dos representaciones distintas:
 
 Las raíces usan la misma separación (`path_key`). Dos carpetas que sólo difieren por acentos no se confunden.
 
-La base nueva se crea como **versión 1 compacta**: `id` y `root_id` son BLOB de 16 bytes, las fechas son ticks UTC en `INTEGER`, y el FTS usa contenido externo (`content = 'files'`) con triggers que usan el comando `'delete'` para actualizar el índice. `files.seq` es `INTEGER PRIMARY KEY` y `id` es BLOB único; el índice apunta a `content_rowid = 'seq'`, así un `VACUUM`, un volcado o una restauración no pueden desalinear el FTS de los archivos. Se conserva `relative_path_key` para la identidad de ruta; no se depende de una collation personalizada. Una base creada por las versiones previas de esta etapa no se migra: se rechaza con un mensaje para eliminarla, ya que no existían catálogos reales.
+La base nueva se crea como **versión 2 compacta**: `id` y `root_id` son BLOB de 16 bytes, las fechas son ticks UTC en `INTEGER`, y el FTS usa contenido externo (`content = 'files'`) con triggers que usan el comando `'delete'` para actualizar el índice. `files.seq` es `INTEGER PRIMARY KEY` y `id` es BLOB único; el índice apunta a `content_rowid = 'seq'`, así un `VACUUM`, un volcado o una restauración no pueden desalinear el FTS de los archivos. Se conserva `relative_path_key` para la identidad de ruta; no se depende de una collation personalizada. Una base creada por las versiones previas de esta etapa no se migra: se rechaza con un mensaje para eliminarla, ya que no existían catálogos reales.
 
 ### Renombrados y movimientos
 
@@ -229,11 +230,52 @@ La corrida escribe `documents.csv`, `pages.csv`, `sizes.csv`, `bases.csv`, `comp
 
 No se mide caché del sistema operativo realmente fría: abrir una conexión nueva no vacía la caché del sistema. Los tiempos corresponden a una máquina y un corpus concretos y no se extrapolan como garantía para colecciones mayores.
 
+## Worker y búsqueda por contenido
+
+`Itarsh.Worker` es una biblioteca hospedada dentro de Desktop: no hay un proceso separado en esta versión. La cola vive en la misma base SQLite y es la fuente de verdad; el Worker sólo coordina el procesamiento en segundo plano con concurrencia inicial **1**.
+
+**Flujo**
+
+1. El escaneo confirma archivos nuevos o modificados y encola sólo `.epub` y `.pdf`.
+2. El Worker toma un trabajo, extrae fuera de la transacción de escritura, comprime Brotli q5 y confirma texto, índice, versión y estado en una transacción corta.
+3. La búsqueda por nombres/rutas sigue usando el índice trigram actual. La búsqueda por contenido usa FTS5 por palabras con posiciones, una vista externa y `itarsh_inflate_brotli`.
+4. La primera página de contenido se muestra sin fragmentos; los fragmentos se cargan después, sólo para esa página.
+
+**Cola persistente**
+
+Estados: `pending`, `processing`, `completed`, `failed`. La clave es `(file_id, content_version, extractor_version)`. Al iniciar, los trabajos `processing` vuelven a `pending`. Los errores transitorios se reintentan con backoff hasta tres intentos; los archivos inválidos, sin texto, limitados o cifrados quedan terminales y no se reintentan indefinidamente. `content_queue` y `file_content` se eliminan en cascada al quitar una raíz. Los archivos ausentes o excluidos no aparecen en resultados de contenido, pero conservan su texto si la raíz se desconecta.
+
+**Versionado**
+
+`files.content_version` cambia cuando cambian tamaño o fecha. Un renombrado sin cambio de contenido conserva el texto y el índice. Un archivo modificado elimina inmediatamente el contenido anterior y encola la versión nueva; el Worker verifica de nuevo la versión y el estado de la cola antes de publicar. Un trabajo viejo que termina después de una actualización no publica nada. No se calculan hashes completos de la colección en cada escaneo.
+
+**Base aislada**
+
+La aplicación usa `%LOCALAPPDATA%\Itarsh\catalog.db` por defecto. Para pruebas y verificación visual se debe definir `ITARSH_CATALOG_PATH` a una base temporal; las preferencias se guardan junto a esa base. El esquema actual es la versión 2: las bases de desarrollo de la versión 1 no se migran y deben recrearse.
+
+**Límites**
+
+- Un documento lógico por archivo; el texto se guarda comprimido con Brotli q5.
+- Sin OCR. PDF con columnas o texto superpuesto puede tener un orden de lectura imperfecto.
+- Los fragmentos usan `snippet()` nativo y fallback propio por documento; una frase puede necesitar el fallback.
+- El Worker no procesa una cola infinita en memoria: reclama un trabajo por vez y mantiene lotes y cachés acotados.
+- La búsqueda por contenido no mezcla ranking con nombres/rutas: el alcance se elige explícitamente.
+- La cola y el contenido se reconstruyen desde los originales; el índice FTS se puede reconstruir desde el texto comprimido.
+
+**Verificación**
+
+```powershell
+$env:ITARSH_CATALOG_PATH = "C:\temp\itarsh-prueba\catalog.db"
+dotnet run --project src/Itarsh.Desktop
+```
+
+Para una comprobación automatizada: `dotnet test Itarsh.slnx`.
+
 ## Limitaciones conocidas
 
-- La aplicación todavía no extrae ni busca contenido: el banco de EPUB/PDF es una herramienta de medición, no el futuro `Itarsh.Worker`. La búsqueda de la interfaz sigue usando nombre y ruta.
+- La extracción de contenido corre en el proceso de Desktop; todavía no hay un servicio independiente ni `FileSystemWatcher`.
 - El banco no implementa capítulos o bloques como unidad FTS; sólo mide compresión por bloques y el costo de localizar el bloque. Tampoco implementa OCR, detección de columnas ni corrección de orden de lectura en PDF.
-- No hay vista previa, miniaturas ni proceso `Itarsh.Worker`.
+- No hay vista previa ni miniaturas.
 - No hay integración con NomiFix ni con TeleVault.
 - El escaneo se inicia manualmente; `FileSystemWatcher` todavía no programa trabajos.
 - En volúmenes sin identidad nativa fiable, mover o renombrar un archivo lo trata como baja más alta.
@@ -244,8 +286,8 @@ No se mide caché del sistema operativo realmente fría: abrir una conexión nue
 
 ## Próximos pasos
 
-1. Extracción de PDF y EPUB en `Itarsh.Worker`, con cola persistente, límites y verificación de versión.
-2. FTS5 sobre el texto extraído y estado de indexación visible en los resultados.
+1. Convertir el Worker hospedado en un servicio independiente si la carga o el control de recursos lo requieren.
+2. Pulir la búsqueda por contenido: filtros adicionales y más cobertura de frases nativas.
 3. Vista previa bajo demanda con WebView2.
 4. Reconciliación al iniciar, `FileSystemWatcher` agrupado y raíces de red.
 5. Contratos versionados con NomiFix y observación de salidas de TeleVault.
