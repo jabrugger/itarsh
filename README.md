@@ -10,7 +10,7 @@ TeleVault descarga. NomiFix organiza. Itarsh encuentra.
 
 Primera versión con correcciones de identidad y uso: el catálogo distingue archivos iguales salvo acentos, recupera archivos que reaparecen, no inventa renombrados por tamaño y fecha, permite recorrer todos los resultados y busca en todas las carpetas por defecto.
 
-Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 1 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. También se completa la interfaz básica: quitar raíces, cancelar escaneos, exclusiones por raíz y resaltado de coincidencias. La suite tiene 98 pruebas.
+Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 1 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. También se completa la interfaz básica: quitar raíces, cancelar escaneos, exclusiones por raíz y resaltado de coincidencias. La suite tiene 107 pruebas.
 
 ## Requisitos
 
@@ -152,6 +152,34 @@ Medición sobre `c:\temp\test_catalogo` (100 PDF, 142,7 MB), con 20 repeticiones
 | Paginación por cursor | 0,4 ms por página |
 
 Es una colección chica: sirve para comprobar el comportamiento real de nombres, extensiones y escaneo, no para extrapolar el rendimiento a una biblioteca grande.
+
+### Banco de contenido EPUB
+
+El mismo ejecutable tiene un modo para analizar almacenamiento de contenido. Siempre lee los EPUB sin modificarlos y crea bases nuevas en una carpeta de salida:
+
+```powershell
+dotnet run -c Release --project tools/Itarsh.Bench -- --content "RUTA_EPUB" --sample 60 --seed 12345 --out "RUTA_SALIDA" --keep
+```
+
+La extracción sigue el `spine` del OPF, respeta el orden de lectura, ignora scripts, estilos y recursos no textuales, y no hace OCR. Un EPUB se guarda como un único documento; las frases pueden cruzar sus capítulos. Las extracciones incompletas por límites no se insertan como si fueran completas.
+
+Bases comparadas:
+
+| Base | Almacenamiento | Índice |
+| --- | --- | --- |
+| A | texto UTF-8 sin comprimir | ninguno |
+| B | texto UTF-8 sin comprimir | FTS5 `unicode61` con contenido externo |
+| C | sin texto | sólo FTS5 `unicode61` contentless |
+| D | texto comprimido con zlib en SQLite | FTS5 `unicode61` contentless |
+| E | texto UTF-8 sin comprimir | FTS5 `trigram` con contenido externo |
+
+Las bases B, C y D usan `unicode61 remove_diacritics 2` y `detail=full` para conservar posiciones de frase. E usa `trigram remove_diacritics 2`: sus búsquedas son de subcadena y no son equivalentes a las de palabra. Los fragmentos de D se calculan descomprimiendo sólo los resultados de la página; no se vuelve a leer el EPUB.
+
+Límites por archivo: 256 MB de EPUB, 32 MB por entrada descomprimida, 512 MB de descompresión acumulada, 64 MB de texto, 2.000 ítems de spine, 10.000 entradas ZIP y 60 s. Si se supera uno, el archivo queda como limitado y no se usa para las bases.
+
+El pico de espacio temporal y la memoria del proceso no se miden de forma fiable. No hay OCR ni extracción fuera del texto del spine.
+
+La corrida escribe `documents.csv`, `bases.csv`, `queries.csv`, `snippets.csv` y `summary.md` en la carpeta de salida, que debe quedar fuera del repositorio o dentro de una carpeta ignorada. `--sample 0` procesa toda la colección; `--seed` fija la muestra; `--keep` conserva la corrida.
 
 ## Limitaciones conocidas
 
