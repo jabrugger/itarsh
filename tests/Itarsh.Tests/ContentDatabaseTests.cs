@@ -16,7 +16,8 @@ public sealed class ContentDatabaseTests
         foreach (var kind in new[]
                  {
                      ContentBaseKind.D1_CompressedContentless,
-                     ContentBaseKind.D2_CompressedView
+                     ContentBaseKind.D2_CompressedView,
+                     ContentBaseKind.D2B_CompressedViewBrotli
                  })
         {
             var path = Path.Combine(directory.Path, $"{kind}.db");
@@ -71,6 +72,32 @@ public sealed class ContentDatabaseTests
     }
 
     [Fact]
+    public void D2BSnippetAndHighlightReadTheBrotliView()
+    {
+        using var directory = new TempDirectory();
+        var documents = Corpus(directory.Path);
+        var path = Path.Combine(directory.Path, "d2b.db");
+
+        ContentDatabaseBuilder.Build(
+            ContentBaseKind.D2B_CompressedViewBrotli, documents, path, CancellationToken.None);
+
+        using var connection = ContentDatabaseBuilder.Open(path);
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT snippet(docs_fts, 0, '[', ']', '…', 16),
+                   highlight(docs_fts, 0, '<', '>')
+              FROM docs_fts
+             WHERE docs_fts MATCH '"alfa beta"'
+             LIMIT 1;
+            """;
+        using var reader = command.ExecuteReader();
+
+        Assert.True(reader.Read());
+        Assert.Contains("alfa", reader.GetString(0), StringComparison.Ordinal);
+        Assert.Contains("<alfa", reader.GetString(1), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void D2FunctionIsRegisteredOnEveryPooledConnection()
     {
         using var directory = new TempDirectory();
@@ -100,9 +127,12 @@ public sealed class ContentDatabaseTests
         var documents = Corpus(directory.Path);
         var d1 = Path.Combine(directory.Path, "d1.db");
         var d2 = Path.Combine(directory.Path, "d2.db");
+        var d2b = Path.Combine(directory.Path, "d2b.db");
 
         ContentDatabaseBuilder.Build(ContentBaseKind.D1_CompressedContentless, documents, d1, CancellationToken.None);
         ContentDatabaseBuilder.Build(ContentBaseKind.D2_CompressedView, documents, d2, CancellationToken.None);
+        ContentDatabaseBuilder.Build(
+            ContentBaseKind.D2B_CompressedViewBrotli, documents, d2b, CancellationToken.None);
 
         var d1Mutation = ContentDatabaseBuilder.VerifyMutation(
             ContentBaseKind.D1_CompressedContentless,
@@ -112,9 +142,14 @@ public sealed class ContentDatabaseTests
             ContentBaseKind.D2_CompressedView,
             d2,
             Path.Combine(directory.Path, "d2-mutation.db"));
+        var d2bMutation = ContentDatabaseBuilder.VerifyMutation(
+            ContentBaseKind.D2B_CompressedViewBrotli,
+            d2b,
+            Path.Combine(directory.Path, "d2b-mutation.db"));
 
         Assert.True(d1Mutation.Passed, d1Mutation.Message);
         Assert.True(d2Mutation.Passed, d2Mutation.Message);
+        Assert.True(d2bMutation.Passed, d2bMutation.Message);
 
         var d1Rebuild = ContentDatabaseBuilder.Rebuild(
             ContentBaseKind.D1_CompressedContentless,
@@ -122,11 +157,16 @@ public sealed class ContentDatabaseTests
         var d2Rebuild = ContentDatabaseBuilder.Rebuild(
             ContentBaseKind.D2_CompressedView,
             Copy(d2, Path.Combine(directory.Path, "d2-rebuild.db")));
+        var d2bRebuild = ContentDatabaseBuilder.Rebuild(
+            ContentBaseKind.D2B_CompressedViewBrotli,
+            Copy(d2b, Path.Combine(directory.Path, "d2b-rebuild.db")));
 
         Assert.True(d1Rebuild.Passed, d1Rebuild.Message);
         Assert.True(d2Rebuild.Passed, d2Rebuild.Message);
+        Assert.True(d2bRebuild.Passed, d2bRebuild.Message);
         Assert.True(d1Rebuild.InflateCalls >= 2);
         Assert.True(d2Rebuild.InflateCalls >= 2);
+        Assert.True(d2bRebuild.InflateCalls >= 2);
     }
 
     [Fact]

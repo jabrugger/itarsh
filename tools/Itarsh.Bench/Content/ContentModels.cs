@@ -24,6 +24,8 @@ public sealed record ContentBenchOptions(
     int Runs,
     int Warmup,
     bool SkipConcurrency,
+    bool SkipCompression,
+    IReadOnlyList<ContentBaseKind> OnlyKinds,
     IReadOnlyList<int> BlockSizes,
     bool ShowHelp,
     ContentBenchLimits Limits)
@@ -41,6 +43,8 @@ public sealed record ContentBenchOptions(
         var runs = 10;
         var warmup = 3;
         var skipConcurrency = false;
+        var skipCompression = false;
+        var onlyKinds = new List<ContentBaseKind>();
         var blocks = new List<int> { 32 * 1024, 64 * 1024 };
         var help = false;
         var limits = new ContentBenchLimits();
@@ -72,6 +76,16 @@ public sealed record ContentBenchOptions(
                     break;
                 case "--skip-concurrency":
                     skipConcurrency = true;
+                    break;
+                case "--skip-compression":
+                    skipCompression = true;
+                    break;
+                case "--only" when index + 1 < args.Length:
+                    onlyKinds = args[++index]
+                        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                        .Select(ParseKind)
+                        .Distinct()
+                        .ToList();
                     break;
                 case "--blocks" when index + 1 < args.Length:
                     blocks = args[++index]
@@ -118,7 +132,7 @@ public sealed record ContentBenchOptions(
         {
             return new ContentBenchOptions(
                 input ?? string.Empty, sample, seed, output ?? string.Empty, keep, runs, warmup,
-                skipConcurrency, blocks, true, limits);
+                skipConcurrency, skipCompression, onlyKinds, blocks, true, limits);
         }
 
         if (string.IsNullOrWhiteSpace(input))
@@ -129,7 +143,39 @@ public sealed record ContentBenchOptions(
         output ??= Path.Combine(Path.GetTempPath(), "itarsh-content-bench");
 
         return new ContentBenchOptions(
-            input, sample, seed, output, keep, runs, warmup, skipConcurrency, blocks, false, limits);
+            input, sample, seed, output, keep, runs, warmup, skipConcurrency, skipCompression,
+            onlyKinds, blocks, false, limits);
+    }
+
+    private static ContentBaseKind ParseKind(string value)
+    {
+        var alias = value.Trim().ToUpperInvariant() switch
+        {
+            "A" => ContentBaseKind.A_Text,
+            "B" => ContentBaseKind.B_TextWordFts,
+            "C" => ContentBaseKind.C_IndexOnly,
+            "D1" => ContentBaseKind.D1_CompressedContentless,
+            "D2" => ContentBaseKind.D2_CompressedView,
+            "D2B" => ContentBaseKind.D2B_CompressedViewBrotli,
+            "E" => ContentBaseKind.E_TextTrigram,
+            _ => (ContentBaseKind?)null
+        };
+
+        if (alias is not null)
+        {
+            return alias.Value;
+        }
+
+        foreach (var kind in Enum.GetValues<ContentBaseKind>())
+        {
+            if (kind.ToString().Equals(value, StringComparison.OrdinalIgnoreCase))
+            {
+                return kind;
+            }
+        }
+
+        throw new ArgumentException(
+            $"Base desconocida: {value}. Valores: A, B, C, D1, D2, D2B, E.");
     }
 
     public string HelpText => """
@@ -142,6 +188,8 @@ public sealed record ContentBenchOptions(
           --runs N             Repeticiones por consulta (por defecto 10).
           --warmup N           Ejecuciones previas sin medir (por defecto 3).
           --skip-concurrency   Omite el escenario de concurrencia y terminación abrupta.
+          --skip-compression   Omite la matriz separada de compresión.
+          --only A,B           Construye sólo las bases indicadas (por ejemplo D2,D2B).
           --blocks N,M         Bloques de compresión en bytes (por defecto 32768,65536).
           --max-text-mb N      Límite de texto extraído por archivo (por defecto 64).
           --max-pdf-mb N       Límite de tamaño de PDF (por defecto 512).
@@ -232,6 +280,7 @@ public enum ContentBaseKind
     C_IndexOnly,
     D1_CompressedContentless,
     D2_CompressedView,
+    D2B_CompressedViewBrotli,
     E_TextTrigram
 }
 
@@ -331,6 +380,18 @@ public sealed record BaseQueryResources(string Base, ResourceUsage Usage, long I
 
 public sealed record NativeCheck(string Base, bool Passed, string Message);
 
+public sealed record PhraseNativeCheck(
+    string Base,
+    string Label,
+    int Documents,
+    int NativeVerified,
+    double NativeP50Ms,
+    double NativeP95Ms,
+    double OwnP50Ms,
+    double OwnP95Ms,
+    string Chosen,
+    string Note);
+
 public sealed record SnippetCheck(
     string Base,
     string Label,
@@ -338,11 +399,17 @@ public sealed record SnippetCheck(
     int Verified,
     IReadOnlyList<string> Failures);
 
-public sealed record MutationCheck(bool Passed, string Message);
+public sealed record MutationCheck(string Base, bool Passed, string Message);
 
-public sealed record RebuildCheck(bool Passed, string Message, int Documents, int InflateCalls);
+public sealed record RebuildCheck(
+    string Base,
+    bool Passed,
+    string Message,
+    int Documents,
+    int InflateCalls);
 
 public sealed record ConcurrencyResult(
+    string Base,
     bool SearchesCompleted,
     int Searches,
     int StaleResults,
@@ -357,10 +424,11 @@ public sealed record ConcurrencyResult(
 public sealed record QueryBenchmarkResult(
     IReadOnlyList<QueryMeasurement> Queries,
     IReadOnlyList<SnippetCheck> Snippets,
-    MutationCheck Mutation,
-    RebuildCheck Rebuild,
-    NativeCheck Native,
-    ConcurrencyResult? Concurrency,
+    IReadOnlyList<PhraseNativeCheck> PhraseNatives,
+    IReadOnlyList<MutationCheck> Mutations,
+    IReadOnlyList<RebuildCheck> Rebuilds,
+    IReadOnlyList<NativeCheck> Natives,
+    IReadOnlyList<ConcurrencyResult> Concurrency,
     IReadOnlyList<BaseQueryResources> Resources,
     int Runs,
     int Warmup,
@@ -379,4 +447,5 @@ public sealed record ExtractionSummary(
     long AuxiliaryTextBytes,
     int SkippedSections,
     TimeSpan WallTime,
-    TimeSpan SumTime);
+    TimeSpan SumTime,
+    ResourceUsage ExtractionResources);

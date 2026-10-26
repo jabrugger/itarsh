@@ -82,6 +82,7 @@ public static class ContentBenchmark
         Console.WriteLine();
 
         var extractionWatch = Stopwatch.StartNew();
+        using var extractionMonitor = new ResourceMonitor(runDirectory);
         var outcomes = new List<ExtractionOutcome>();
         var documents = new List<ExtractedDocument>();
         var pageRows = new List<(int Seq, int Page, int Offset)>();
@@ -133,8 +134,10 @@ public static class ContentBenchmark
         }
 
         extractionWatch.Stop();
+        var extractionResources = extractionMonitor.Stop();
 
-        var summary = Summarize(selected, outcomes, documents, extractionWatch.Elapsed);
+        var summary = Summarize(
+            selected, outcomes, documents, extractionWatch.Elapsed, extractionResources);
         WriteDocuments(runDirectory, outcomes, documents);
         WritePages(runDirectory, pageRows);
 
@@ -172,7 +175,11 @@ public static class ContentBenchmark
         var measurements = new List<BaseMeasurement>();
         var issues = new List<string>();
 
-        foreach (var kind in Enum.GetValues<ContentBaseKind>())
+        var kinds = options.OnlyKinds.Count > 0
+            ? options.OnlyKinds
+            : Enum.GetValues<ContentBaseKind>();
+
+        foreach (var kind in kinds)
         {
             var directory = Path.Combine(runDirectory, "bases", kind.ToString());
             Directory.CreateDirectory(directory);
@@ -207,8 +214,12 @@ public static class ContentBenchmark
             return 1;
         }
 
-        var compression = MeasureCompression(documents, options.BlockSizes);
-        var blockLocators = MeasureBlockLocator(documents, options.BlockSizes);
+        var compression = options.SkipCompression
+            ? new List<CompressionVariant>()
+            : MeasureCompression(documents, options.BlockSizes);
+        var blockLocators = options.SkipCompression
+            ? new List<BlockLocatorMeasurement>()
+            : MeasureBlockLocator(documents, options.BlockSizes);
         var queryResult = ContentQueryBenchmark.Run(
             databases,
             plan,
@@ -222,7 +233,7 @@ public static class ContentBenchmark
         WriteCompression(runDirectory, compression);
         WriteBlockLocators(runDirectory, blockLocators);
         WriteQueries(runDirectory, queryResult);
-        WriteResources(runDirectory, measurements, queryResult, runMonitor);
+        WriteResources(runDirectory, measurements, queryResult, runMonitor, summary.ExtractionResources);
         var finalUsage = runMonitor.Stop();
         WriteSummary(
             runDirectory,
@@ -266,7 +277,8 @@ public static class ContentBenchmark
         IReadOnlyList<string> selected,
         IReadOnlyList<ExtractionOutcome> outcomes,
         IReadOnlyList<ExtractedDocument> documents,
-        TimeSpan wallTime)
+        TimeSpan wallTime,
+        ResourceUsage extractionResources)
     {
         return new ExtractionSummary(
             selected.Count,
@@ -282,7 +294,8 @@ public static class ContentBenchmark
             documents.Sum(document => document.AuxiliaryTextBytes),
             outcomes.Sum(outcome => outcome.SkippedSections),
             wallTime,
-            TimeSpan.FromTicks(outcomes.Sum(outcome => outcome.Elapsed.Ticks)));
+            TimeSpan.FromTicks(outcomes.Sum(outcome => outcome.Elapsed.Ticks)),
+            extractionResources);
     }
 
     private static int Count(IReadOnlyList<ExtractionOutcome> outcomes, ExtractionStatus status) =>
@@ -812,16 +825,31 @@ public static class ContentBenchmark
         File.WriteAllText(Path.Combine(runDirectory, "snippets.csv"), snippets.ToString(), Encoding.UTF8);
 
         var checks = new StringBuilder();
-        checks.AppendLine("control,resultado,mensaje");
-        checks.AppendLine($"mutacion,{(result.Mutation.Passed ? "ok" : "fallo")},{Escape(result.Mutation.Message)}");
-        checks.AppendLine($"reconstruccion,{(result.Rebuild.Passed ? "ok" : "fallo")},{Escape(result.Rebuild.Message)}");
-        checks.AppendLine($"highlight_nativo,{(result.Native.Passed ? "ok" : "fallo")},{Escape(result.Native.Message)}");
+        checks.AppendLine("control,base,resultado,mensaje");
 
-        if (result.Concurrency is not null)
+        foreach (var mutation in result.Mutations)
         {
-            var concurrency = result.Concurrency;
             checks.AppendLine(
-                $"concurrencia,{(concurrency.SearchesCompleted && concurrency.StaleResults == 0 ? "ok" : "fallo")}," +
+                $"mutacion,{mutation.Base},{(mutation.Passed ? "ok" : "fallo")},{Escape(mutation.Message)}");
+        }
+
+        foreach (var rebuild in result.Rebuilds)
+        {
+            checks.AppendLine(
+                $"reconstruccion,{rebuild.Base},{(rebuild.Passed ? "ok" : "fallo")},{Escape(rebuild.Message)}");
+        }
+
+        foreach (var native in result.Natives)
+        {
+            checks.AppendLine(
+                $"highlight_nativo,{native.Base},{(native.Passed ? "ok" : "fallo")},{Escape(native.Message)}");
+        }
+
+        foreach (var concurrency in result.Concurrency)
+        {
+            checks.AppendLine(
+                $"concurrencia,{concurrency.Base}," +
+                $"{(concurrency.SearchesCompleted && concurrency.StaleResults == 0 ? "ok" : "fallo")}," +
                 Escape(
                     $"búsquedas={concurrency.Searches}; obsoletos={concurrency.StaleResults}; " +
                     $"lote={concurrency.BatchDocuments}; cancelado={concurrency.Cancelled}; " +
@@ -831,17 +859,50 @@ public static class ContentBenchmark
         }
 
         File.WriteAllText(Path.Combine(runDirectory, "checks.csv"), checks.ToString(), Encoding.UTF8);
+
+        var phrases = new StringBuilder();
+        phrases.AppendLine(
+            "base,consulta,documentos,nativo_verificados,nativo_p50_ms,nativo_p95_ms," +
+            "propio_p50_ms,propio_p95_ms,elegido,nota");
+
+        foreach (var phrase in result.PhraseNatives)
+        {
+            phrases.AppendLine(string.Join(',',
+                phrase.Base,
+                Escape(phrase.Label),
+                phrase.Documents,
+                phrase.NativeVerified,
+                phrase.NativeP50Ms.ToString("F2", CultureInfo.InvariantCulture),
+                phrase.NativeP95Ms.ToString("F2", CultureInfo.InvariantCulture),
+                phrase.OwnP50Ms.ToString("F2", CultureInfo.InvariantCulture),
+                phrase.OwnP95Ms.ToString("F2", CultureInfo.InvariantCulture),
+                phrase.Chosen,
+                Escape(phrase.Note)));
+        }
+
+        File.WriteAllText(Path.Combine(runDirectory, "phrases.csv"), phrases.ToString(), Encoding.UTF8);
     }
 
     private static void WriteResources(
         string runDirectory,
         IReadOnlyList<BaseMeasurement> measurements,
         QueryBenchmarkResult result,
-        ResourceMonitor runMonitor)
+        ResourceMonitor runMonitor,
+        ResourceUsage extractionResources)
     {
         var builder = new StringBuilder();
         builder.AppendLine(
             "fase,pico_ws_bytes,pico_privada_bytes,ws_actual_bytes,pico_directorio_bytes,cpu_ms,duracion_ms,muestras");
+
+        builder.AppendLine(string.Join(',',
+            "extraccion",
+            extractionResources.PeakWorkingSetBytes,
+            extractionResources.PeakPrivateBytes,
+            extractionResources.CurrentWorkingSetBytes,
+            extractionResources.PeakDirectoryBytes,
+            extractionResources.CpuTime.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture),
+            extractionResources.Duration.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture),
+            extractionResources.Samples));
 
         foreach (var item in measurements)
         {
@@ -995,33 +1056,66 @@ public static class ContentBenchmark
         }
 
         builder.AppendLine();
+        builder.AppendLine("## Frases: nativo vs propio");
+        builder.AppendLine();
+        builder.AppendLine(
+            "| Base | Consulta | Docs | Nativo verificados | Nativo p50/p95 | Propio p50/p95 | Elegido |");
+        builder.AppendLine("| --- | --- | ---: | ---: | ---: | ---: | --- |");
+
+        if (queries is not null)
+        {
+            foreach (var phrase in queries.PhraseNatives)
+            {
+                builder.AppendLine(
+                    $"| {phrase.Base} | {phrase.Label} | {phrase.Documents} | " +
+                    $"{phrase.NativeVerified}/{phrase.Documents} | " +
+                    $"{phrase.NativeP50Ms:N2}/{phrase.NativeP95Ms:N2} ms | " +
+                    $"{phrase.OwnP50Ms:N2}/{phrase.OwnP95Ms:N2} ms | {phrase.Chosen} |");
+            }
+        }
+
+        builder.AppendLine();
         builder.AppendLine("## Controles");
         builder.AppendLine();
 
         if (queries is not null)
         {
-            builder.AppendLine(
-                $"- Mutación: {(queries.Mutation.Passed ? "OK" : "FALLÓ")} · {queries.Mutation.Message}");
-            builder.AppendLine(
-                $"- Reconstrucción: {(queries.Rebuild.Passed ? "OK" : "FALLÓ")} · {queries.Rebuild.Message}");
-            builder.AppendLine(
-                $"- highlight() nativo: {(queries.Native.Passed ? "OK" : "FALLÓ")} · {queries.Native.Message}");
-
-            if (queries.Concurrency is not null)
+            foreach (var mutation in queries.Mutations)
             {
-                var concurrency = queries.Concurrency;
                 builder.AppendLine(
-                    $"- Concurrencia: búsquedas={concurrency.Searches}, obsoletos={concurrency.StaleResults}, " +
-                    $"lote={concurrency.BatchDocuments}, cancelado={concurrency.Cancelled}, " +
-                    $"hijo terminado={concurrency.ChildKilled}, integridad={concurrency.IntegrityOk}, " +
-                    $"FTS={concurrency.FtsIntegrityOk}, reconstrucción={concurrency.RebuildOk}. " +
-                    concurrency.Message);
+                    $"- Mutación {mutation.Base}: {(mutation.Passed ? "OK" : "FALLÓ")} · {mutation.Message}");
+            }
+
+            foreach (var rebuild in queries.Rebuilds)
+            {
+                builder.AppendLine(
+                    $"- Reconstrucción {rebuild.Base}: {(rebuild.Passed ? "OK" : "FALLÓ")} · {rebuild.Message}");
+            }
+
+            foreach (var native in queries.Natives)
+            {
+                builder.AppendLine(
+                    $"- highlight() {native.Base}: {(native.Passed ? "OK" : "FALLÓ")} · {native.Message}");
+            }
+
+            foreach (var concurrency in queries.Concurrency)
+            {
+                builder.AppendLine(
+                    $"- Concurrencia {concurrency.Base}: búsquedas={concurrency.Searches}, " +
+                    $"obsoletos={concurrency.StaleResults}, lote={concurrency.BatchDocuments}, " +
+                    $"cancelado={concurrency.Cancelled}, hijo terminado={concurrency.ChildKilled}, " +
+                    $"integridad={concurrency.IntegrityOk}, FTS={concurrency.FtsIntegrityOk}, " +
+                    $"reconstrucción={concurrency.RebuildOk}. {concurrency.Message}");
             }
         }
 
         builder.AppendLine();
         builder.AppendLine("## Recursos");
         builder.AppendLine();
+        builder.AppendLine(
+            $"Extracción: pico WS {Format(summary.ExtractionResources.PeakWorkingSetBytes)} · " +
+            $"privada {Format(summary.ExtractionResources.PeakPrivateBytes)} · " +
+            $"CPU {summary.ExtractionResources.CpuTime.TotalSeconds:N2} s");
         builder.AppendLine(
             $"Pico de working set de la corrida: {Format(totalUsage.PeakWorkingSetBytes)} · " +
             $"memoria privada: {Format(totalUsage.PeakPrivateBytes)} · " +
@@ -1141,20 +1235,32 @@ public static class ContentBenchmark
     private static void PrintChecks(QueryBenchmarkResult result)
     {
         Console.WriteLine();
-        Console.WriteLine(
-            $"Mutación: {(result.Mutation.Passed ? "OK" : "FALLÓ")} · {result.Mutation.Message}");
-        Console.WriteLine(
-            $"Reconstrucción: {(result.Rebuild.Passed ? "OK" : "FALLÓ")} · {result.Rebuild.Message}");
-        Console.WriteLine(
-            $"highlight() nativo: {(result.Native.Passed ? "OK" : "FALLÓ")} · {result.Native.Message}");
 
-        if (result.Concurrency is not null)
+        foreach (var mutation in result.Mutations)
         {
-            var concurrency = result.Concurrency;
             Console.WriteLine(
-                $"Concurrencia: {concurrency.Searches} búsquedas · obsoletos {concurrency.StaleResults} · " +
-                $"integridad {concurrency.IntegrityOk} · FTS {concurrency.FtsIntegrityOk} · " +
-                $"hijo terminado {concurrency.ChildKilled} · reconstrucción {concurrency.RebuildOk}");
+                $"Mutación {mutation.Base}: {(mutation.Passed ? "OK" : "FALLÓ")} · {mutation.Message}");
+        }
+
+        foreach (var rebuild in result.Rebuilds)
+        {
+            Console.WriteLine(
+                $"Reconstrucción {rebuild.Base}: {(rebuild.Passed ? "OK" : "FALLÓ")} · {rebuild.Message}");
+        }
+
+        foreach (var native in result.Natives)
+        {
+            Console.WriteLine(
+                $"highlight() {native.Base}: {(native.Passed ? "OK" : "FALLÓ")} · {native.Message}");
+        }
+
+        foreach (var concurrency in result.Concurrency)
+        {
+            Console.WriteLine(
+                $"Concurrencia {concurrency.Base}: {concurrency.Searches} búsquedas · " +
+                $"obsoletos {concurrency.StaleResults} · integridad {concurrency.IntegrityOk} · " +
+                $"FTS {concurrency.FtsIntegrityOk} · hijo terminado {concurrency.ChildKilled} · " +
+                $"reconstrucción {concurrency.RebuildOk}");
         }
 
         if (result.Issues.Count > 0)
@@ -1167,44 +1273,52 @@ public static class ContentBenchmark
         IReadOnlyList<BaseMeasurement> measurements,
         QueryBenchmarkResult result)
     {
-        var d1 = measurements.FirstOrDefault(item => item.Kind == ContentBaseKind.D1_CompressedContentless);
-        var d2 = measurements.FirstOrDefault(item => item.Kind == ContentBaseKind.D2_CompressedView);
+        var candidates = measurements
+            .Where(item => item.Kind is ContentBaseKind.D1_CompressedContentless
+                or ContentBaseKind.D2_CompressedView
+                or ContentBaseKind.D2B_CompressedViewBrotli)
+            .ToArray();
 
-        if (d1 is null || d2 is null)
+        if (candidates.Length == 0)
         {
             return;
         }
 
-        var d1Fragment = result.Queries
-            .Where(item => item.Base == d1.Kind.ToString() && item.FragmentP95Ms is not null)
-            .Select(item => item.FragmentP95Ms!.Value)
-            .DefaultIfEmpty(0)
-            .Max();
-        var d2Fragment = result.Queries
-            .Where(item => item.Base == d2.Kind.ToString() && item.FragmentP95Ms is not null)
-            .Select(item => item.FragmentP95Ms!.Value)
-            .DefaultIfEmpty(0)
-            .Max();
-        var d2Inflate = result.Queries
-            .Where(item => item.Base == d2.Kind.ToString())
-            .Select(item => item.InflateCallsPerRun)
-            .DefaultIfEmpty(0)
-            .Max();
-
         Console.WriteLine();
-        Console.WriteLine("Cierre de la comparación D1/D2:");
+        Console.WriteLine("Cierre de la comparación de almacenamiento comprimido:");
+
+        foreach (var candidate in candidates)
+        {
+            var name = candidate.Kind.ToString();
+            var fragment = result.Queries
+                .Where(item => item.Base == name && item.FragmentP95Ms is not null)
+                .Select(item => item.FragmentP95Ms!.Value)
+                .DefaultIfEmpty(0)
+                .Max();
+            var inflate = result.Queries
+                .Where(item => item.Base == name)
+                .Select(item => item.InflateCallsPerRun)
+                .DefaultIfEmpty(0)
+                .Max();
+
+            Console.WriteLine(
+                $"  {name}: {ContentCompression.FormatBytes(candidate.Compacted.DatabaseBytes)} · " +
+                $"fragmento p95 máx {fragment:N2} ms · hasta {inflate} descompresiones por consulta");
+        }
+
+        var d1 = candidates.FirstOrDefault(item => item.Kind == ContentBaseKind.D1_CompressedContentless);
+        var d2 = candidates.FirstOrDefault(item => item.Kind == ContentBaseKind.D2_CompressedView);
+
+        if (d1 is not null && d2 is not null)
+        {
+            Console.WriteLine(
+                $"  Diferencia de tamaño (D2 - D1): " +
+                $"{ContentCompression.FormatBytes(d2.Compacted.DatabaseBytes - d1.Compacted.DatabaseBytes)}");
+        }
+
         Console.WriteLine(
-            $"  D1 {ContentCompression.FormatBytes(d1.Compacted.DatabaseBytes)} · " +
-            $"fragmento p95 máx {d1Fragment:N2} ms");
-        Console.WriteLine(
-            $"  D2 {ContentCompression.FormatBytes(d2.Compacted.DatabaseBytes)} · " +
-            $"fragmento p95 máx {d2Fragment:N2} ms · hasta {d2Inflate} descompresiones por consulta");
-        Console.WriteLine(
-            $"  Diferencia de tamaño (D2 - D1): " +
-            $"{ContentCompression.FormatBytes(d2.Compacted.DatabaseBytes - d1.Compacted.DatabaseBytes)}");
-        Console.WriteLine(
-            "  La recomendación final depende de si snippet()/highlight() nativos compensan el costo " +
-            "de mantener la vista y la función en todas las conexiones.");
+            "  La recomendación depende de la cobertura de los fragmentos nativos y del costo de " +
+            "mantener la vista y la función en todas las conexiones.");
     }
 
     private static (double P50, double P95) Percentiles(List<double> values)

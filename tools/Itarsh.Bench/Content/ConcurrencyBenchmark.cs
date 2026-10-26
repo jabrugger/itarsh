@@ -7,14 +7,18 @@ using Microsoft.Data.Sqlite;
 namespace Itarsh.Bench.Content;
 
 /// <summary>
-/// Escenario acotado de concurrencia y recuperación sobre una copia de D1.
-/// No toca bases del usuario ni procesos ajenos.
+/// Escenario acotado de concurrencia y recuperación sobre una copia de una
+/// base comprimida (D1, D2 o D2B). No toca bases ni procesos ajenos.
 /// </summary>
 public static class ConcurrencyBenchmark
 {
-    public static ConcurrencyResult Run(string sourcePath, string workDirectory, CancellationToken cancellationToken)
+    public static ConcurrencyResult Run(
+        ContentBaseKind kind,
+        string sourcePath,
+        string workDirectory,
+        CancellationToken cancellationToken)
     {
-        var databasePath = Path.Combine(workDirectory, "concurrency.db");
+        var databasePath = Path.Combine(workDirectory, $"concurrency-{kind}.db");
         ContentDatabaseBuilder.CopyDatabase(sourcePath, databasePath);
 
         var searches = 0;
@@ -42,7 +46,7 @@ public static class ConcurrencyBenchmark
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var seq = next++;
-                Insert(connection, seq, $"zzconcurrent{index}", $"concurrent-{index}");
+                Insert(connection, kind, seq, $"zzconcurrent{index}", $"concurrent-{index}");
                 inserted.Add(seq);
                 batchDocuments++;
             }
@@ -55,12 +59,8 @@ public static class ConcurrencyBenchmark
                 var seq = inserted[index];
                 // Baja del índice con el texto viejo, cambio de contenido y alta nueva.
                 using var transaction = connection.BeginTransaction();
-                ContentDatabaseBuilder.Execute(
-                    connection,
-                    transaction,
-                    "DELETE FROM docs_fts WHERE rowid = $seq;",
-                    ("$seq", seq));
-                Update(connection, transaction, seq, $"zzconcurrent{index}v2");
+                DeleteIndex(connection, kind, transaction, seq);
+                Update(connection, kind, transaction, seq, $"zzconcurrent{index}v2");
                 transaction.Commit();
                 updated.Add(seq);
             }
@@ -70,11 +70,7 @@ public static class ConcurrencyBenchmark
                 cancellationToken.ThrowIfCancellationRequested();
                 var seq = inserted[index];
                 using var transaction = connection.BeginTransaction();
-                ContentDatabaseBuilder.Execute(
-                    connection,
-                    transaction,
-                    "DELETE FROM docs_fts WHERE rowid = $seq;",
-                    ("$seq", seq));
+                DeleteIndex(connection, kind, transaction, seq);
                 ContentDatabaseBuilder.Execute(
                     connection,
                     transaction,
@@ -148,7 +144,7 @@ public static class ConcurrencyBenchmark
                 ftsIntegrityOk = orphaned == 0;
             }
 
-            var child = RunChildAndKill(databasePath, out childKilled);
+            var child = RunChildAndKill(kind, databasePath, out childKilled);
 
             if (child)
             {
@@ -174,7 +170,7 @@ public static class ConcurrencyBenchmark
                 {
                     foreach (var (seq, blob) in childDocuments)
                     {
-                        var text = ContentCompression.Decompress(blob);
+                        var text = ContentDatabaseBuilder.DecompressFor(kind, blob);
                         var term = text.Split(' ', 2)[0];
 
                         if (ContentDatabaseBuilder.CountMatches(recovery, ContentDatabaseBuilder.Quote(term)) < 1)
@@ -185,7 +181,7 @@ public static class ConcurrencyBenchmark
                 }
 
                 var childRebuild = ContentDatabaseBuilder.Rebuild(
-                    ContentBaseKind.D1_CompressedContentless, databasePath);
+                    kind, databasePath);
                 rebuildOk = childRebuild.Passed;
 
                 using (var after = ContentDatabaseBuilder.Open(databasePath))
@@ -204,6 +200,7 @@ public static class ConcurrencyBenchmark
         }
 
         return new ConcurrencyResult(
+            kind.ToString(),
             searches > 0,
             searches,
             stale,
@@ -258,7 +255,7 @@ public static class ConcurrencyBenchmark
         return searches;
     }
 
-    private static bool RunChildAndKill(string databasePath, out bool killed)
+    private static bool RunChildAndKill(ContentBaseKind kind, string databasePath, out bool killed)
     {
         killed = false;
         var assembly = typeof(ConcurrencyBenchmark).Assembly.Location;
@@ -271,7 +268,7 @@ public static class ConcurrencyBenchmark
         var start = new ProcessStartInfo
         {
             FileName = Environment.ProcessPath ?? "dotnet",
-            Arguments = BuildChildArguments(assembly, databasePath),
+            Arguments = BuildChildArguments(assembly, kind, databasePath),
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
@@ -299,15 +296,19 @@ public static class ConcurrencyBenchmark
         return true;
     }
 
-    private static string BuildChildArguments(string assembly, string databasePath)
+    private static string BuildChildArguments(
+        string assembly,
+        ContentBaseKind kind,
+        string databasePath)
     {
         var executable = Environment.ProcessPath ?? "dotnet";
         var isDotnet = Path.GetFileNameWithoutExtension(executable)
             .Equals("dotnet", StringComparison.OrdinalIgnoreCase);
+        var arguments = $"--child-mutate \"{databasePath}\" {kind} 1000000";
 
         return isDotnet
-            ? $"\"{assembly}\" --child-mutate \"{databasePath}\" 1000000"
-            : $"--child-mutate \"{databasePath}\" 1000000";
+            ? $"\"{assembly}\" {arguments}"
+            : arguments;
     }
 
     private static bool CheckIntegrity(SqliteConnection connection, out string detail)
@@ -318,11 +319,41 @@ public static class ConcurrencyBenchmark
         return string.Equals(detail, "ok", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static void Insert(SqliteConnection connection, long seq, string term, string source)
+    private static void DeleteIndex(
+        SqliteConnection connection,
+        ContentBaseKind kind,
+        SqliteTransaction transaction,
+        long seq)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+
+        if (ContentDatabaseBuilder.IsView(kind))
+        {
+            command.CommandText = """
+                INSERT INTO docs_fts (docs_fts, rowid, text)
+                SELECT 'delete', seq, text FROM documents_text WHERE seq = $seq;
+                """;
+        }
+        else
+        {
+            command.CommandText = "DELETE FROM docs_fts WHERE rowid = $seq;";
+        }
+
+        command.Add("$seq", seq);
+        command.ExecuteNonQuery();
+    }
+
+    private static void Insert(
+        SqliteConnection connection,
+        ContentBaseKind kind,
+        long seq,
+        string term,
+        string source)
     {
         var text = $"{term} cuerpo sintético del escenario de concurrencia";
         var bytes = Encoding.UTF8.GetBytes(text);
-        var compressed = ContentCompression.CompressZlib(bytes);
+        var compressed = ContentDatabaseBuilder.CompressFor(kind, bytes);
         var hash = SHA256.HashData(bytes)[..16];
 
         using var transaction = connection.BeginTransaction();
@@ -349,20 +380,38 @@ public static class ConcurrencyBenchmark
         using (var command = connection.CreateCommand())
         {
             command.Transaction = transaction;
-            command.CommandText = "INSERT INTO docs_fts (rowid, text) VALUES ($seq, $text);";
-            command.Add("$seq", seq);
-            command.Add("$text", text);
+
+            if (ContentDatabaseBuilder.IsView(kind))
+            {
+                command.CommandText = """
+                    INSERT INTO docs_fts (rowid, text)
+                    SELECT seq, text FROM documents_text WHERE seq = $seq;
+                    """;
+                command.Add("$seq", seq);
+            }
+            else
+            {
+                command.CommandText = "INSERT INTO docs_fts (rowid, text) VALUES ($seq, $text);";
+                command.Add("$seq", seq);
+                command.Add("$text", text);
+            }
+
             command.ExecuteNonQuery();
         }
 
         transaction.Commit();
     }
 
-    private static void Update(SqliteConnection connection, SqliteTransaction transaction, long seq, string term)
+    private static void Update(
+        SqliteConnection connection,
+        ContentBaseKind kind,
+        SqliteTransaction transaction,
+        long seq,
+        string term)
     {
         var text = $"{term} cuerpo actualizado del escenario";
         var bytes = Encoding.UTF8.GetBytes(text);
-        var compressed = ContentCompression.CompressZlib(bytes);
+        var compressed = ContentDatabaseBuilder.CompressFor(kind, bytes);
         var hash = SHA256.HashData(bytes)[..16];
 
         using (var command = connection.CreateCommand())
@@ -385,9 +434,22 @@ public static class ConcurrencyBenchmark
         using (var command = connection.CreateCommand())
         {
             command.Transaction = transaction;
-            command.CommandText = "INSERT INTO docs_fts (rowid, text) VALUES ($seq, $text);";
-            command.Add("$seq", seq);
-            command.Add("$text", text);
+
+            if (ContentDatabaseBuilder.IsView(kind))
+            {
+                command.CommandText = """
+                    INSERT INTO docs_fts (rowid, text)
+                    SELECT seq, text FROM documents_text WHERE seq = $seq;
+                    """;
+                command.Add("$seq", seq);
+            }
+            else
+            {
+                command.CommandText = "INSERT INTO docs_fts (rowid, text) VALUES ($seq, $text);";
+                command.Add("$seq", seq);
+                command.Add("$text", text);
+            }
+
             command.ExecuteNonQuery();
         }
     }
@@ -395,7 +457,7 @@ public static class ConcurrencyBenchmark
 
 public static class ChildMutations
 {
-    public static int Run(string databasePath, int count)
+    public static int Run(string databasePath, ContentBaseKind kind, int count)
     {
         using var connection = ContentDatabaseBuilder.Open(databasePath);
         var next = ContentDatabaseBuilder.Scalar(connection, "SELECT COALESCE(MAX(seq), 0) FROM documents;") + 1;
@@ -404,7 +466,7 @@ public static class ChildMutations
         {
             var text = string.Join(' ', Enumerable.Range(0, 4000).Select(value => $"childterm{index} palabra{value}"));
             var bytes = Encoding.UTF8.GetBytes(text);
-            var compressed = ContentCompression.CompressZlib(bytes);
+            var compressed = ContentDatabaseBuilder.CompressFor(kind, bytes);
             var hash = SHA256.HashData(bytes)[..16];
 
             using var transaction = connection.BeginTransaction();
@@ -430,9 +492,22 @@ public static class ChildMutations
             using (var command = connection.CreateCommand())
             {
                 command.Transaction = transaction;
-                command.CommandText = "INSERT INTO docs_fts (rowid, text) VALUES ($seq, $text);";
-                command.Add("$seq", next);
-                command.Add("$text", text);
+
+                if (ContentDatabaseBuilder.IsView(kind))
+                {
+                    command.CommandText = """
+                        INSERT INTO docs_fts (rowid, text)
+                        SELECT seq, text FROM documents_text WHERE seq = $seq;
+                        """;
+                    command.Add("$seq", next);
+                }
+                else
+                {
+                    command.CommandText = "INSERT INTO docs_fts (rowid, text) VALUES ($seq, $text);";
+                    command.Add("$seq", next);
+                    command.Add("$text", text);
+                }
+
                 command.ExecuteNonQuery();
             }
 

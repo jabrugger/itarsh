@@ -8,6 +8,25 @@ namespace Itarsh.Bench.Content;
 
 public static class ContentDatabaseBuilder
 {
+    public static bool IsCompressed(ContentBaseKind kind) =>
+        kind is ContentBaseKind.D1_CompressedContentless
+            or ContentBaseKind.D2_CompressedView
+            or ContentBaseKind.D2B_CompressedViewBrotli;
+
+    public static bool IsView(ContentBaseKind kind) =>
+        kind is ContentBaseKind.D2_CompressedView
+            or ContentBaseKind.D2B_CompressedViewBrotli;
+
+    public static byte[] CompressFor(ContentBaseKind kind, byte[] bytes) =>
+        kind == ContentBaseKind.D2B_CompressedViewBrotli
+            ? ContentCompression.CompressBrotli(bytes, 5)
+            : ContentCompression.CompressZlib(bytes);
+
+    public static string DecompressFor(ContentBaseKind kind, byte[] blob) =>
+        kind == ContentBaseKind.D2B_CompressedViewBrotli
+            ? ContentCompression.DecompressBrotliText(blob)
+            : ContentCompression.Decompress(blob);
+
     public static BaseMeasurement Build(
         ContentBaseKind kind,
         IReadOnlyList<ExtractedDocument> documents,
@@ -39,7 +58,7 @@ public static class ContentDatabaseBuilder
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var bytes = File.ReadAllBytes(document.TextPath);
-                var text = kind == ContentBaseKind.D2_CompressedView
+                var text = IsView(kind)
                     ? null
                     : Encoding.UTF8.GetString(bytes);
                 var hash = SHA256.HashData(bytes);
@@ -53,14 +72,14 @@ public static class ContentDatabaseBuilder
                 insertDocument.Add("$hash", hash[..16]);
                 insertDocument.Add("$version", 0);
 
-                if (kind is ContentBaseKind.D1_CompressedContentless or ContentBaseKind.D2_CompressedView)
+                if (IsCompressed(kind))
                 {
                     var compressionWatch = Stopwatch.StartNew();
-                    var compressed = ContentCompression.CompressZlib(bytes);
+                    var compressed = CompressFor(kind, bytes);
                     compressionWatch.Stop();
                     compressionTicks += compressionWatch.ElapsedTicks;
 
-                    if (!ContentCompression.DecompressZlib(compressed).AsSpan().SequenceEqual(bytes))
+                    if (!DecompressFor(kind, compressed).Equals(Encoding.UTF8.GetString(bytes), StringComparison.Ordinal))
                     {
                         throw new InvalidOperationException("La compresión no preservó el texto.");
                     }
@@ -83,7 +102,7 @@ public static class ContentDatabaseBuilder
 
                 insertFts.Add("$seq", document.Seq);
 
-                if (kind == ContentBaseKind.D2_CompressedView)
+                if (IsView(kind))
                 {
                     insertFts.ExecuteNonQuery();
                 }
@@ -136,7 +155,7 @@ public static class ContentDatabaseBuilder
             databasePath,
             documents.Count,
             documents.Sum(document => document.TextBytes),
-            kind is ContentBaseKind.D1_CompressedContentless or ContentBaseKind.D2_CompressedView
+            IsCompressed(kind)
                 ? SumCompressed(databasePath)
                 : documents.Sum(document => document.TextBytes),
             normal,
@@ -167,6 +186,10 @@ public static class ContentDatabaseBuilder
         connection.CreateFunction<byte[], string?>(
             "itarsh_inflate",
             ContentCompression.InflateText,
+            isDeterministic: true);
+        connection.CreateFunction<byte[], string?>(
+            "itarsh_inflate_brotli",
+            ContentCompression.InflateTextBrotli,
             isDeterministic: true);
 
         using var command = connection.CreateCommand();
@@ -307,7 +330,7 @@ public static class ContentDatabaseBuilder
             {
                 count = RebuildContentless(connection);
             }
-            else if (kind == ContentBaseKind.D2_CompressedView)
+            else if (IsView(kind))
             {
                 Execute(connection, "INSERT INTO docs_fts (docs_fts) VALUES ('rebuild');");
                 count = (int)Scalar(connection, "SELECT COUNT(*) FROM documents;");
@@ -315,17 +338,18 @@ public static class ContentDatabaseBuilder
             }
             else
             {
-                return new RebuildCheck(false, "Sólo se reconstruyen D1 y D2.", 0, 0);
+                return new RebuildCheck(kind.ToString(), false, "Sólo se reconstruyen bases comprimidas.", 0, 0);
             }
         }
         catch (SqliteException exception)
         {
-            return new RebuildCheck(false, exception.Message, count, (int)(ContentCompression.InflateCalls - inflateBefore));
+            return new RebuildCheck(kind.ToString(), false, exception.Message, count, (int)(ContentCompression.InflateCalls - inflateBefore));
         }
 
         var inflateCalls = (int)(ContentCompression.InflateCalls - inflateBefore);
         var ok = count > 0;
         return new RebuildCheck(
+            kind.ToString(),
             ok,
             ok ? "Índice reconstruido desde el texto comprimido." : "No se pudo reconstruir.",
             count,
@@ -344,8 +368,8 @@ public static class ContentDatabaseBuilder
             var beta = "zzbetaunica";
             var alphaHash = Hash(alpha);
             var betaHash = Hash(beta);
-            var alphaBlob = ContentCompression.CompressZlib(Encoding.UTF8.GetBytes(alpha));
-            var betaBlob = ContentCompression.CompressZlib(Encoding.UTF8.GetBytes(beta));
+            var alphaBlob = CompressFor(kind, Encoding.UTF8.GetBytes(alpha));
+            var betaBlob = CompressFor(kind, Encoding.UTF8.GetBytes(beta));
 
             using (var transaction = connection.BeginTransaction())
             {
@@ -377,7 +401,7 @@ public static class ContentDatabaseBuilder
             using (var transaction = connection.BeginTransaction())
             {
                 InsertDocument(connection, transaction, kind, seq + 1, "zzrollback", Hash("zzrollback"),
-                    ContentCompression.CompressZlib(Encoding.UTF8.GetBytes("zzrollback")));
+                    CompressFor(kind, Encoding.UTF8.GetBytes("zzrollback")));
                 InsertIndex(connection, transaction, kind, seq + 1, "zzrollback");
                 transaction.Rollback();
             }
@@ -403,11 +427,11 @@ public static class ContentDatabaseBuilder
                 : $"alta={inserted}; viejo ausente={oldGone}; nuevo={newFound}; versión={versionMatches}; " +
                   $"rollback={rolledBack}; baja={deleted}.";
 
-            return new MutationCheck(passed, message);
+            return new MutationCheck(kind.ToString(), passed, message);
         }
         catch (Exception exception) when (exception is SqliteException or InvalidOperationException or IOException)
         {
-            return new MutationCheck(false, exception.Message);
+            return new MutationCheck(kind.ToString(), false, exception.Message);
         }
     }
 
@@ -509,7 +533,7 @@ public static class ContentDatabaseBuilder
                     version INTEGER NOT NULL DEFAULT 0
                 );
                 """,
-            ContentBaseKind.D1_CompressedContentless or ContentBaseKind.D2_CompressedView => """
+            ContentBaseKind.D1_CompressedContentless or ContentBaseKind.D2_CompressedView or ContentBaseKind.D2B_CompressedViewBrotli => """
                 CREATE TABLE documents (
                     seq INTEGER PRIMARY KEY,
                     source_path TEXT NOT NULL,
@@ -545,11 +569,15 @@ public static class ContentDatabaseBuilder
             return;
         }
 
-        if (kind == ContentBaseKind.D2_CompressedView)
+        if (IsView(kind))
         {
-            Execute(connection, """
+            var function = kind == ContentBaseKind.D2B_CompressedViewBrotli
+                ? "itarsh_inflate_brotli"
+                : "itarsh_inflate";
+
+            Execute(connection, $"""
                 CREATE VIEW documents_text AS
-                SELECT seq, itarsh_inflate(text_zlib) AS text
+                SELECT seq, {function}(text_zlib) AS text
                   FROM documents;
                 """);
 
@@ -607,7 +635,7 @@ public static class ContentDatabaseBuilder
                     seq, source_path, title, language, original_bytes, text_bytes, text_hash, version)
                 VALUES ($seq, $path, $title, $language, $original, $textBytes, $hash, $version);
                 """,
-            ContentBaseKind.D1_CompressedContentless or ContentBaseKind.D2_CompressedView => """
+            ContentBaseKind.D1_CompressedContentless or ContentBaseKind.D2_CompressedView or ContentBaseKind.D2B_CompressedViewBrotli => """
                 INSERT INTO documents (
                     seq, source_path, title, language, original_bytes, text_bytes, text_hash, version,
                     compressed_bytes, text_zlib)
@@ -636,7 +664,7 @@ public static class ContentDatabaseBuilder
 
         var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = kind == ContentBaseKind.D2_CompressedView
+        command.CommandText = IsView(kind)
             ? """
                 INSERT INTO docs_fts (rowid, text)
                 SELECT seq, text FROM documents_text WHERE seq = $seq;
@@ -663,7 +691,7 @@ public static class ContentDatabaseBuilder
                     seq, source_path, title, language, original_bytes, text_bytes, text_hash, version)
                 VALUES ($seq, 'mutation', 'mutation', '', $textBytes, $textBytes, $hash, 0);
                 """,
-            ContentBaseKind.D1_CompressedContentless or ContentBaseKind.D2_CompressedView => """
+            ContentBaseKind.D1_CompressedContentless or ContentBaseKind.D2_CompressedView or ContentBaseKind.D2B_CompressedViewBrotli => """
                 INSERT INTO documents (
                     seq, source_path, title, language, original_bytes, text_bytes, text_hash, version,
                     compressed_bytes, text_zlib)
@@ -684,7 +712,7 @@ public static class ContentDatabaseBuilder
         command.Add("$textBytes", textBytes);
         command.Add("$hash", hash);
 
-        if (kind is ContentBaseKind.D1_CompressedContentless or ContentBaseKind.D2_CompressedView)
+        if (IsCompressed(kind))
         {
             command.Add("$compressed", compressed.Length);
             command.Add("$blob", compressed);
@@ -711,7 +739,7 @@ public static class ContentDatabaseBuilder
 
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = kind == ContentBaseKind.D2_CompressedView
+        command.CommandText = IsView(kind)
             ? """
                 INSERT INTO docs_fts (rowid, text)
                 SELECT seq, text FROM documents_text WHERE seq = $seq;
@@ -741,7 +769,7 @@ public static class ContentDatabaseBuilder
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
 
-        if (kind == ContentBaseKind.D2_CompressedView)
+        if (IsView(kind))
         {
             command.CommandText = """
                 INSERT INTO docs_fts (docs_fts, rowid, text)
@@ -771,7 +799,7 @@ public static class ContentDatabaseBuilder
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText =
-            kind is ContentBaseKind.D1_CompressedContentless or ContentBaseKind.D2_CompressedView
+            IsCompressed(kind)
                 ? """
                     UPDATE documents
                        SET text_bytes = $textBytes, text_hash = $hash, version = version + 1,
@@ -788,7 +816,7 @@ public static class ContentDatabaseBuilder
         command.Add("$textBytes", textBytes);
         command.Add("$hash", hash);
 
-        if (kind is ContentBaseKind.D1_CompressedContentless or ContentBaseKind.D2_CompressedView)
+        if (IsCompressed(kind))
         {
             command.Add("$compressed", compressed.Length);
             command.Add("$blob", compressed);

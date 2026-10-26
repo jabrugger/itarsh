@@ -9,9 +9,17 @@ using Itarsh.Infrastructure.FileSystem;
 using Itarsh.Infrastructure.Sqlite;
 using Microsoft.Data.Sqlite;
 
-if (args.Length >= 3 && args[0].Equals("--child-mutate", StringComparison.Ordinal))
+if (args.Length >= 4 && args[0].Equals("--child-mutate", StringComparison.Ordinal))
 {
-    return ChildMutations.Run(args[1], int.Parse(args[2], CultureInfo.InvariantCulture));
+    var kind = Enum.GetValues<ContentBaseKind>()
+        .FirstOrDefault(value => value.ToString().Equals(args[2], StringComparison.OrdinalIgnoreCase));
+
+    if (kind == default)
+    {
+        return 2;
+    }
+
+    return ChildMutations.Run(args[1], kind, int.Parse(args[3], CultureInfo.InvariantCulture));
 }
 
 if (args.Any(argument => argument.Equals("--content", StringComparison.Ordinal)))

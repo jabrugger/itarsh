@@ -41,9 +41,10 @@ public static class ContentText
 {
     private static readonly Regex ReferenceWord = new(@"[^\W_]+", RegexOptions.Compiled);
 
-    public static IReadOnlyList<TextToken> Tokenize(string text)
+    public static IReadOnlyList<TextToken> Tokenize(string text) => EnumerateTokens(text).ToList();
+
+    public static IEnumerable<TextToken> EnumerateTokens(string text)
     {
-        var tokens = new List<TextToken>();
         var builder = new StringBuilder();
         var tokenStart = -1;
         var tokenEnd = -1;
@@ -61,12 +62,26 @@ public static class ContentText
                     builder.Clear();
                 }
 
-                builder.Append(rune.ToString());
+                if (rune.IsBmp)
+                {
+                    builder.Append((char)rune.Value);
+                }
+                else
+                {
+                    builder.Append(rune.ToString());
+                }
+
                 tokenEnd = index + width;
             }
             else if (tokenStart >= 0)
             {
-                AddToken(tokens, builder, tokenStart, tokenEnd);
+                var token = CreateToken(builder, tokenStart, tokenEnd);
+
+                if (token is not null)
+                {
+                    yield return token.Value;
+                }
+
                 tokenStart = -1;
             }
 
@@ -75,10 +90,13 @@ public static class ContentText
 
         if (tokenStart >= 0)
         {
-            AddToken(tokens, builder, tokenStart, tokenEnd);
-        }
+            var token = CreateToken(builder, tokenStart, tokenEnd);
 
-        return tokens;
+            if (token is not null)
+            {
+                yield return token.Value;
+            }
+        }
     }
 
     /// <summary>
@@ -90,6 +108,28 @@ public static class ContentText
         if (string.IsNullOrEmpty(value))
         {
             return string.Empty;
+        }
+
+        var ascii = true;
+        var hasUpper = false;
+
+        foreach (var character in value)
+        {
+            if (character >= 128)
+            {
+                ascii = false;
+                break;
+            }
+
+            if (char.IsUpper(character))
+            {
+                hasUpper = true;
+            }
+        }
+
+        if (ascii)
+        {
+            return hasUpper ? value.ToLowerInvariant() : value;
         }
 
         var decomposed = value.Normalize(NormalizationForm.FormD);
@@ -120,7 +160,9 @@ public static class ContentText
         int maxFragments = 2,
         int windowTokens = 48)
     {
-        var tokens = Tokenize(text).ToArray();
+        var tokens = spec.Kind == ContentQueryKind.MultiWord
+            ? TokenizeMultiWord(text, spec, windowTokens)
+            : Tokenize(text).ToArray();
 
         if (tokens.Length == 0)
         {
@@ -352,6 +394,53 @@ public static class ContentText
         return windows;
     }
 
+    private static TextToken[] TokenizeMultiWord(
+        string text,
+        ContentQuerySpec spec,
+        int windowTokens)
+    {
+        var index = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        foreach (var term in spec.Terms)
+        {
+            if (!index.ContainsKey(term))
+            {
+                index[term] = index.Count;
+            }
+        }
+
+        var counts = new int[index.Count];
+        var tokens = new List<TextToken>();
+        var distinct = 0;
+        var matchedEnd = -1;
+
+        foreach (var token in EnumerateTokens(text))
+        {
+            tokens.Add(token);
+
+            if (!token.IsBoundary && index.TryGetValue(token.Folded, out var term))
+            {
+                if (counts[term]++ == 0)
+                {
+                    distinct++;
+                }
+            }
+
+            if (matchedEnd < 0 && distinct == index.Count)
+            {
+                matchedEnd = tokens.Count - 1;
+            }
+
+            if (matchedEnd >= 0
+                && tokens.Count - 1 >= matchedEnd + Math.Max(8, windowTokens / 2))
+            {
+                break;
+            }
+        }
+
+        return tokens.ToArray();
+    }
+
     private static List<(int Start, int End)> MultiWordWindows(
         IReadOnlyList<TextToken> tokens,
         ContentQuerySpec spec,
@@ -359,30 +448,63 @@ public static class ContentText
         int windowTokens)
     {
         var windows = new List<(int Start, int End)>();
+
+        if (tokens.Count == 0 || spec.Terms.Count == 0)
+        {
+            return windows;
+        }
+
+        var index = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        foreach (var term in spec.Terms)
+        {
+            if (!index.ContainsKey(term))
+            {
+                index[term] = index.Count;
+            }
+        }
+
+        var counts = new int[index.Count];
+        var left = 0;
+        var distinct = 0;
         var bestStart = -1;
+        var bestEnd = -1;
         var bestCount = 0;
 
-        for (var start = 0; start < tokens.Count; start++)
+        for (var right = 0; right < tokens.Count; right++)
         {
-            var end = Math.Min(tokens.Count - 1, start + windowTokens - 1);
-            var count = 0;
+            var token = tokens[right];
 
-            foreach (var term in spec.Terms)
+            if (!token.IsBoundary && index.TryGetValue(token.Folded, out var term))
             {
-                for (var index = start; index <= end; index++)
+                if (counts[term]++ == 0)
                 {
-                    if (tokens[index].Folded.Equals(term, StringComparison.Ordinal))
-                    {
-                        count++;
-                        break;
-                    }
+                    distinct++;
                 }
             }
 
-            if (count > bestCount)
+            while (right - left + 1 > windowTokens)
             {
-                bestCount = count;
-                bestStart = start;
+                var old = tokens[left];
+
+                if (!old.IsBoundary && index.TryGetValue(old.Folded, out var oldTerm))
+                {
+                    counts[oldTerm]--;
+
+                    if (counts[oldTerm] == 0)
+                    {
+                        distinct--;
+                    }
+                }
+
+                left++;
+            }
+
+            if (distinct > bestCount)
+            {
+                bestCount = distinct;
+                bestStart = left;
+                bestEnd = right;
             }
         }
 
@@ -391,32 +513,32 @@ public static class ContentText
             return windows;
         }
 
-        windows.Add((bestStart, Math.Min(tokens.Count - 1, bestStart + windowTokens - 1)));
+        windows.Add((bestStart, bestEnd));
 
         // Si quedaron términos fuera de la ventana, se agrega un fragmento
         // acotado por cada término faltante (hasta el máximo pedido).
         var covered = new HashSet<string>(StringComparer.Ordinal);
 
-        for (var index = windows[0].Start; index <= windows[0].End; index++)
+        for (var indexInWindow = windows[0].Start; indexInWindow <= windows[0].End; indexInWindow++)
         {
-            covered.Add(tokens[index].Folded);
+            covered.Add(tokens[indexInWindow].Folded);
         }
 
-        foreach (var term in spec.Terms.Where(term => !covered.Contains(term)))
+        foreach (var missing in spec.Terms.Where(term => !covered.Contains(term)))
         {
             if (windows.Count >= maxFragments)
             {
                 break;
             }
 
-            for (var index = 0; index < tokens.Count; index++)
+            for (var indexInWindow = 0; indexInWindow < tokens.Count; indexInWindow++)
             {
-                if (!tokens[index].Folded.Equals(term, StringComparison.Ordinal))
+                if (!tokens[indexInWindow].Folded.Equals(missing, StringComparison.Ordinal))
                 {
                     continue;
                 }
 
-                var start = Math.Max(0, index - windowTokens / 2);
+                var start = Math.Max(0, indexInWindow - windowTokens / 2);
                 windows.Add((start, Math.Min(tokens.Count - 1, start + windowTokens - 1)));
                 break;
             }
@@ -567,16 +689,13 @@ public static class ContentText
         return end;
     }
 
-    private static void AddToken(List<TextToken> tokens, StringBuilder builder, int start, int end)
+    private static TextToken? CreateToken(StringBuilder builder, int start, int end)
     {
         var folded = Fold(builder.ToString());
 
-        if (folded.Length == 0)
-        {
-            return;
-        }
-
-        tokens.Add(new TextToken(folded, start, end - start, IsBoundaryToken(folded)));
+        return folded.Length == 0
+            ? null
+            : new TextToken(folded, start, end - start, IsBoundaryToken(folded));
     }
 
     private static bool IsTokenRune(Rune rune)

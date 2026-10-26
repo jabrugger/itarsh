@@ -20,9 +20,13 @@ public static class ContentQueryBenchmark
     {
         var queries = new List<QueryMeasurement>();
         var snippets = new List<SnippetCheck>();
+        var phraseNatives = new List<PhraseNativeCheck>();
+        var mutations = new List<MutationCheck>();
+        var rebuilds = new List<RebuildCheck>();
+        var natives = new List<NativeCheck>();
+        var concurrencyResults = new List<ConcurrencyResult>();
         var issues = new List<string>();
         var resources = new List<BaseQueryResources>();
-        NativeCheck native = new("—", false, "No se evaluó highlight().");
 
         Directory.CreateDirectory(workDirectory);
 
@@ -86,8 +90,8 @@ public static class ContentQueryBenchmark
                     (freshP50, freshP95) = Percentiles(fresh);
                 }
 
-                double? fragmentP50 = null;
-                double? fragmentP95 = null;
+                var fragmentP50 = (double?)null;
+                var fragmentP95 = (double?)null;
                 double? readP50 = null;
                 double? readP95 = null;
                 double? decompressP50 = null;
@@ -98,11 +102,13 @@ public static class ContentQueryBenchmark
                 var fragmentsVerified = 0;
                 var inflateCallsPerRun = 0;
                 var note = string.Empty;
+                PhraseNativeCheck? phraseNative = null;
 
-                if (kind is ContentBaseKind.D1_CompressedContentless)
+                if (kind == ContentBaseKind.D1_CompressedContentless)
                 {
                     var fragments = MeasureOwnFragments(
                         connection,
+                        kind,
                         spec,
                         runs,
                         warmup,
@@ -124,10 +130,66 @@ public static class ContentQueryBenchmark
                     snippets.Add(new SnippetCheck(
                         kind.ToString(), spec.Label, fragments.Documents, fragments.Verified, fragments.Failures));
                 }
-                else if (kind is ContentBaseKind.D2_CompressedView or ContentBaseKind.B_TextWordFts
-                    or ContentBaseKind.E_TextTrigram)
+                else if (kind == ContentBaseKind.C_IndexOnly)
                 {
-                    var fragments = MeasureNativeFragments(
+                    note = "C: sin texto almacenado, no hay fragmentos.";
+                }
+                else if (spec.Kind == ContentQueryKind.Phrase)
+                {
+                    var nativeResult = MeasureNativeSnippet(
+                        connection,
+                        spec,
+                        kind,
+                        runs,
+                        warmup,
+                        cancellationToken,
+                        issues,
+                        reportIssues: false);
+                    var ownResult = MeasureSqlSelection(
+                        connection,
+                        spec,
+                        kind,
+                        runs,
+                        warmup,
+                        cancellationToken,
+                        issues);
+                    var hybrid = MeasurePhraseHybrid(
+                        connection,
+                        spec,
+                        kind,
+                        runs,
+                        warmup,
+                        cancellationToken,
+                        issues);
+
+                    fragmentP50 = hybrid.P50;
+                    fragmentP95 = hybrid.P95;
+                    fragmentDocuments = hybrid.Documents;
+                    fragmentsVerified = hybrid.Verified;
+                    inflateCallsPerRun = hybrid.InflateCallsPerRun;
+                    note = hybrid.FallbackDocuments == 0
+                        ? $"{kind}: snippet() nativo cubre {hybrid.NativeVerified}/{hybrid.Documents} frases."
+                        : $"{kind}: snippet() nativo cubre {hybrid.NativeVerified}/{hybrid.Documents}; " +
+                          $"se completa {hybrid.FallbackDocuments} documento(s) con selección propia.";
+
+                    phraseNative = new PhraseNativeCheck(
+                        kind.ToString(),
+                        spec.Label,
+                        nativeResult.Documents,
+                        nativeResult.Verified,
+                        nativeResult.P50,
+                        nativeResult.P95,
+                        ownResult.P50,
+                        ownResult.P95,
+                        hybrid.FallbackDocuments == 0 ? "nativo" : "híbrido",
+                        note);
+
+                    snippets.Add(new SnippetCheck(
+                        kind.ToString(), spec.Label, hybrid.Documents, hybrid.Verified, hybrid.Failures));
+                }
+                else if (spec.Kind == ContentQueryKind.MultiWord)
+                {
+                    var fragments = MeasureSqlSelection(
                         connection,
                         spec,
                         kind,
@@ -140,20 +202,37 @@ public static class ContentQueryBenchmark
                     fragmentDocuments = fragments.Documents;
                     fragmentsVerified = fragments.Verified;
                     inflateCallsPerRun = fragments.InflateCallsPerRun;
-                    note = kind == ContentBaseKind.D2_CompressedView
-                        ? spec.Kind is ContentQueryKind.Phrase or ContentQueryKind.MultiWord
-                            ? "D2: texto de la vista + selección propia (frase/multi)."
-                            : "D2: snippet() nativo sobre vista con descompresión."
-                        : spec.Kind is ContentQueryKind.Phrase or ContentQueryKind.MultiWord
-                            ? "Texto almacenado + selección propia (frase/multi)."
-                            : "Fragmento nativo de FTS5 sobre texto almacenado.";
+                    note = $"{kind}: selección propia con ventana deslizante.";
 
                     snippets.Add(new SnippetCheck(
                         kind.ToString(), spec.Label, fragments.Documents, fragments.Verified, fragments.Failures));
                 }
                 else
                 {
-                    note = "C: sin texto almacenado, no hay fragmentos.";
+                    var fragments = MeasureNativeSnippet(
+                        connection,
+                        spec,
+                        kind,
+                        runs,
+                        warmup,
+                        cancellationToken,
+                        issues);
+                    fragmentP50 = fragments.P50;
+                    fragmentP95 = fragments.P95;
+                    fragmentDocuments = fragments.Documents;
+                    fragmentsVerified = fragments.Verified;
+                    inflateCallsPerRun = fragments.InflateCallsPerRun;
+                    note = ContentDatabaseBuilder.IsView(kind)
+                        ? $"{kind}: snippet() nativo con descompresión."
+                        : "Fragmento nativo de FTS5 sobre texto almacenado.";
+
+                    snippets.Add(new SnippetCheck(
+                        kind.ToString(), spec.Label, fragments.Documents, fragments.Verified, fragments.Failures));
+                }
+
+                if (phraseNative is not null)
+                {
+                    phraseNatives.Add(phraseNative);
                 }
 
                 queries.Add(new QueryMeasurement(
@@ -181,9 +260,9 @@ public static class ContentQueryBenchmark
                     note));
             }
 
-            if (kind == ContentBaseKind.D2_CompressedView && native.Base == "—")
+            if (ContentDatabaseBuilder.IsView(kind))
             {
-                native = CheckNativeHighlight(connection, plan, issues);
+                natives.Add(CheckNativeHighlight(connection, kind, plan, issues));
             }
 
             var usage = monitor.Stop();
@@ -193,53 +272,39 @@ public static class ContentQueryBenchmark
                 ContentCompression.InflateCalls - inflateBefore));
         }
 
-        var d1 = databases.FirstOrDefault(item => item.Kind == ContentBaseKind.D1_CompressedContentless);
-        var d2 = databases.FirstOrDefault(item => item.Kind == ContentBaseKind.D2_CompressedView);
-
-        var mutation = new MutationCheck(false, "No se evaluó.");
-        var rebuild = new RebuildCheck(false, "No se evaluó.", 0, 0);
-        ConcurrencyResult? concurrency = null;
-
-        if (d1.DatabasePath is not null)
+        foreach (var (kind, path) in databases)
         {
-            var copy = Path.Combine(workDirectory, "d1-copy.db");
-            ContentDatabaseBuilder.CopyDatabase(d1.DatabasePath, copy);
-            rebuild = ContentDatabaseBuilder.Rebuild(ContentBaseKind.D1_CompressedContentless, copy);
-            mutation = ContentDatabaseBuilder.VerifyMutation(
-                ContentBaseKind.D1_CompressedContentless,
+            if (!ContentDatabaseBuilder.IsCompressed(kind))
+            {
+                continue;
+            }
+
+            var copy = Path.Combine(workDirectory, $"{kind}-copy.db");
+            ContentDatabaseBuilder.CopyDatabase(path, copy);
+            rebuilds.Add(ContentDatabaseBuilder.Rebuild(kind, copy));
+            mutations.Add(ContentDatabaseBuilder.VerifyMutation(
+                kind,
                 copy,
-                Path.Combine(workDirectory, "d1-mutation.db"));
+                Path.Combine(workDirectory, $"{kind}-mutation.db")));
 
             if (!skipConcurrency)
             {
-                concurrency = ConcurrencyBenchmark.Run(copy, workDirectory, cancellationToken);
+                concurrencyResults.Add(ConcurrencyBenchmark.Run(kind, copy, workDirectory, cancellationToken));
             }
         }
 
-        if (d2.DatabasePath is not null)
-        {
-            var copy = Path.Combine(workDirectory, "d2-copy.db");
-            ContentDatabaseBuilder.CopyDatabase(d2.DatabasePath, copy);
-            var d2Rebuild = ContentDatabaseBuilder.Rebuild(ContentBaseKind.D2_CompressedView, copy);
-
-            rebuild = new RebuildCheck(
-                rebuild.Passed && d2Rebuild.Passed,
-                $"{rebuild.Message} {d2Rebuild.Message}".Trim(),
-                rebuild.Documents + d2Rebuild.Documents,
-                rebuild.InflateCalls + d2Rebuild.InflateCalls);
-
-            var d2Mutation = ContentDatabaseBuilder.VerifyMutation(
-                ContentBaseKind.D2_CompressedView,
-                copy,
-                Path.Combine(workDirectory, "d2-mutation.db"));
-
-            mutation = new MutationCheck(
-                mutation.Passed && d2Mutation.Passed,
-                $"D1: {mutation.Message} D2: {d2Mutation.Message}");
-        }
-
         return new QueryBenchmarkResult(
-            queries, snippets, mutation, rebuild, native, concurrency, resources, runs, warmup, issues);
+            queries,
+            snippets,
+            phraseNatives,
+            mutations,
+            rebuilds,
+            natives,
+            concurrencyResults,
+            resources,
+            runs,
+            warmup,
+            issues);
     }
 
     private static HashSet<int> QuerySet(SqliteConnection connection, string query)
@@ -285,6 +350,7 @@ public static class ContentQueryBenchmark
 
     private static OwnFragments MeasureOwnFragments(
         SqliteConnection connection,
+        ContentBaseKind kind,
         ContentQuerySpec spec,
         int runs,
         int warmup,
@@ -294,7 +360,7 @@ public static class ContentQueryBenchmark
         for (var index = 0; index < warmup; index++)
         {
             var page = ExecutePage(connection, spec.FtsQuery);
-            ReadOwnFragments(connection, page, spec);
+            ReadOwnFragments(connection, kind, page, spec);
         }
 
         var totals = new List<double>(runs);
@@ -322,7 +388,7 @@ public static class ContentQueryBenchmark
                 readWatch.Stop();
                 readTicks += readWatch.ElapsedTicks;
                 var inflateWatch = Stopwatch.StartNew();
-                var text = ContentCompression.Decompress(blob);
+                var text = ContentDatabaseBuilder.DecompressFor(kind, blob);
                 inflateWatch.Stop();
                 decompressTicks += inflateWatch.ElapsedTicks;
 
@@ -372,29 +438,29 @@ public static class ContentQueryBenchmark
         return new OwnFragments(p50, p95, r50, r95, d50, d95, s50, s95, documents, verified, failures);
     }
 
-    private static void ReadOwnFragments(SqliteConnection connection, IReadOnlyList<long> page, ContentQuerySpec spec)
+    private static void ReadOwnFragments(
+        SqliteConnection connection,
+        ContentBaseKind kind,
+        IReadOnlyList<long> page,
+        ContentQuerySpec spec)
     {
         foreach (var seq in page)
         {
-            var text = ContentCompression.Decompress(ReadCompressedText(connection, seq));
+            var text = ContentDatabaseBuilder.DecompressFor(kind, ReadCompressedText(connection, seq));
             _ = ContentText.BuildSnippets(text, spec);
         }
     }
 
-    private static NativeFragments MeasureNativeFragments(
+    private static NativeFragments MeasureNativeSnippet(
         SqliteConnection connection,
         ContentQuerySpec spec,
         ContentBaseKind kind,
         int runs,
         int warmup,
         CancellationToken cancellationToken,
-        List<string> issues)
+        List<string> issues,
+        bool reportIssues = true)
     {
-        if (spec.Kind is ContentQueryKind.Phrase or ContentQueryKind.MultiWord)
-        {
-            return MeasureSqlSelection(connection, spec, kind, runs, warmup, cancellationToken, issues);
-        }
-
         for (var index = 0; index < warmup; index++)
         {
             _ = ExecuteNativeSnippets(connection, spec);
@@ -440,7 +506,10 @@ public static class ContentQueryBenchmark
 
         foreach (var failure in failures)
         {
-            issues.Add($"{kind} / {spec.Label}: {failure}");
+            if (reportIssues)
+            {
+                issues.Add($"{kind} / {spec.Label}: {failure}");
+            }
         }
 
         var (p50, p95) = Percentiles(totals);
@@ -454,9 +523,125 @@ public static class ContentQueryBenchmark
     }
 
     /// <summary>
-    /// Para frase y varios términos, snippet() no garantiza una ventana que
-    /// contenga todos los términos. Se lee el texto desde la vista (o desde la
-    /// tabla en B) y se elige la ventana con el mismo criterio que D1.
+    /// Para frases se usa el snippet nativo por documento y se completa con
+    /// selección propia sólo los documentos donde la verificación nativa falla.
+    /// </summary>
+    private static PhraseHybridResult MeasurePhraseHybrid(
+        SqliteConnection connection,
+        ContentQuerySpec spec,
+        ContentBaseKind kind,
+        int runs,
+        int warmup,
+        CancellationToken cancellationToken,
+        List<string> issues)
+    {
+        var sample = ExecuteNativeSnippets(connection, spec);
+        var fallback = sample
+            .Where(row => !VerifyNative(row.Snippet, spec))
+            .Select(row => row.Seq)
+            .ToHashSet();
+
+        for (var index = 0; index < warmup; index++)
+        {
+            _ = ExecuteHybridRows(connection, spec, kind, fallback);
+        }
+
+        var inflateBefore = ContentCompression.InflateCalls;
+        var totals = new List<double>(runs);
+        var documents = 0;
+        var verified = 0;
+        var failures = new List<string>();
+
+        for (var index = 0; index < runs; index++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var watch = Stopwatch.StartNew();
+            var rows = ExecuteHybridRows(connection, spec, kind, fallback);
+            watch.Stop();
+            totals.Add(watch.Elapsed.TotalMilliseconds);
+
+            if (index != 0)
+            {
+                continue;
+            }
+
+            documents = rows.Count;
+
+            foreach (var row in rows)
+            {
+                var ok = row.OwnFragments is not null
+                    ? ContentText.VerifyFragments(row.OwnFragments, spec)
+                    : VerifyNative(row.Snippet, spec);
+
+                if (ok)
+                {
+                    verified++;
+                }
+                else
+                {
+                    failures.Add($"seq {row.Seq}: el fragmento híbrido no muestra la frase.");
+                }
+            }
+        }
+
+        var inflateCalls = ContentCompression.InflateCalls - inflateBefore;
+
+        foreach (var failure in failures)
+        {
+            issues.Add($"{kind} / {spec.Label}: {failure}");
+        }
+
+        var (p50, p95) = Percentiles(totals);
+        return new PhraseHybridResult(
+            p50,
+            p95,
+            documents,
+            verified,
+            documents - fallback.Count,
+            fallback.Count,
+            (int)Math.Max(0, inflateCalls / Math.Max(1, runs)),
+            failures);
+    }
+
+    private static List<(long Seq, string Snippet, IReadOnlyList<SnippetFragment>? OwnFragments)>
+        ExecuteHybridRows(
+            SqliteConnection connection,
+            ContentQuerySpec spec,
+            ContentBaseKind kind,
+            IReadOnlySet<long> fallback)
+    {
+        var rows = ExecuteNativeSnippets(connection, spec);
+        var results = new List<(long, string, IReadOnlyList<SnippetFragment>?)>(rows.Count);
+
+        foreach (var (seq, snippet) in rows)
+        {
+            IReadOnlyList<SnippetFragment>? own = null;
+
+            if (fallback.Contains(seq))
+            {
+                own = ContentText.BuildSnippets(FetchText(connection, kind, seq), spec);
+            }
+
+            results.Add((seq, snippet, own));
+        }
+
+        return results;
+    }
+
+    private static string FetchText(SqliteConnection connection, ContentBaseKind kind, long seq)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = ContentDatabaseBuilder.IsView(kind)
+            ? "SELECT text FROM documents_text WHERE seq = $seq;"
+            : "SELECT text FROM documents WHERE seq = $seq;";
+        command.Add("$seq", seq);
+        return (string)(command.ExecuteScalar()
+            ?? throw new InvalidOperationException($"No se encontró texto para seq {seq}."));
+    }
+
+    /// <summary>
+    /// Para varios términos se lee el texto desde la vista (o desde la tabla
+    /// en B) y se elige la ventana con el mismo criterio que D1.
     /// </summary>
     private static NativeFragments MeasureSqlSelection(
         SqliteConnection connection,
@@ -536,7 +721,7 @@ public static class ContentQueryBenchmark
         ContentBaseKind kind)
     {
         using var command = connection.CreateCommand();
-        command.CommandText = kind == ContentBaseKind.D2_CompressedView
+        command.CommandText = ContentDatabaseBuilder.IsView(kind)
             ? """
                 SELECT d.seq, t.text
                   FROM docs_fts
@@ -626,6 +811,7 @@ public static class ContentQueryBenchmark
 
     private static NativeCheck CheckNativeHighlight(
         SqliteConnection connection,
+        ContentBaseKind kind,
         IReadOnlyList<PlannedQuery> plan,
         List<string> issues)
     {
@@ -649,14 +835,15 @@ public static class ContentQueryBenchmark
 
             if (!reader.Read())
             {
-                return new NativeCheck("D2", false, "highlight() no devolvió resultados.");
+                return new NativeCheck(kind.ToString(), false, "highlight() no devolvió resultados.");
             }
 
             var seq = reader.GetInt64(0);
             var highlighted = reader.GetString(1);
             var clean = highlighted.Replace("\u0001", string.Empty, StringComparison.Ordinal)
                 .Replace("\u0002", string.Empty, StringComparison.Ordinal);
-            var stored = ContentCompression.Decompress(
+            var stored = ContentDatabaseBuilder.DecompressFor(
+                kind,
                 ReadCompressedText(connection, seq));
 
             var ok = clean.Equals(stored, StringComparison.Ordinal)
@@ -694,15 +881,15 @@ public static class ContentQueryBenchmark
 
             if (!ok)
             {
-                issues.Add($"D2 / highlight: {message}");
+                issues.Add($"{kind} / highlight: {message}");
             }
 
-            return new NativeCheck("D2", ok, message);
+            return new NativeCheck(kind.ToString(), ok, message);
         }
         catch (SqliteException exception)
         {
-            issues.Add($"D2 / highlight: {exception.Message}");
-            return new NativeCheck("D2", false, exception.Message);
+            issues.Add($"{kind} / highlight: {exception.Message}");
+            return new NativeCheck(kind.ToString(), false, exception.Message);
         }
     }
 
@@ -773,4 +960,14 @@ public static class ContentQueryBenchmark
         int Verified,
         IReadOnlyList<string> Failures,
         int InflateCallsPerRun);
+
+    private sealed record PhraseHybridResult(
+        double P50,
+        double P95,
+        int Documents,
+        int Verified,
+        int NativeVerified,
+        int FallbackDocuments,
+        int InflateCallsPerRun,
+        IReadOnlyList<string> Failures);
 }

@@ -56,6 +56,12 @@ public static class ContentCompression
         return Encoding.UTF8.GetString(DecompressZlib(compressed));
     }
 
+    public static string InflateTextBrotli(byte[] compressed)
+    {
+        Interlocked.Increment(ref _inflateCalls);
+        return Encoding.UTF8.GetString(DecompressBrotli(compressed));
+    }
+
     public static string Decode(byte[] utf8) => Encoding.UTF8.GetString(utf8);
 
     public static byte[] CompressBrotli(byte[] utf8, int quality)
@@ -80,6 +86,9 @@ public static class ContentCompression
         brotli.CopyTo(output);
         return output.ToArray();
     }
+
+    public static string DecompressBrotliText(byte[] compressed) =>
+        Encoding.UTF8.GetString(DecompressBrotli(compressed));
 
     /// <summary>
     /// Divide bytes UTF-8 en bloques que terminan en un límite de carácter.

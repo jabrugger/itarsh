@@ -162,6 +162,26 @@ public sealed class ContentTextTests
             spec));
     }
 
+    [Fact]
+    public void MultiWordStopsAfterFindingAllTermsAndKeepsContext()
+    {
+        var trailer = string.Join(' ', Enumerable.Repeat("cola", 5000));
+        var text = $"alfa relleno beta {trailer}";
+        var spec = new ContentQuerySpec(
+            "varias",
+            ContentQueryKind.MultiWord,
+            ["alfa", "beta"],
+            "\"alfa\" AND \"beta\"");
+
+        var fragments = ContentText.BuildSnippets(text, spec);
+
+        var fragment = Assert.Single(fragments);
+        Assert.True(ContentText.VerifyFragments(fragments, spec));
+        Assert.Contains("alfa", fragment.Text, StringComparison.Ordinal);
+        Assert.Contains("beta", fragment.Text, StringComparison.Ordinal);
+        Assert.True(fragment.Text.Length < text.Length / 10);
+    }
+
     private static ContentQuerySpec Word(string term) =>
         new("palabra", ContentQueryKind.Word, [term], $"\"{term}\"");
 
