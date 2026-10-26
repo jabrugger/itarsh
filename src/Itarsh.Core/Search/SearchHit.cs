@@ -5,7 +5,11 @@ namespace Itarsh.Core.Search;
 public enum MatchField
 {
     Name,
-    Path
+    Path,
+    Content
 }
 
-public sealed record SearchHit(CatalogEntry Entry, MatchField MatchField);
+public sealed record SearchHit(CatalogEntry Entry, MatchField MatchField)
+{
+    public ContentSnippet? Snippet { get; init; }
+}

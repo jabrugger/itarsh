@@ -18,5 +18,6 @@
   <ItemGroup>
     <ProjectReference Include="..\Itarsh.Core\Itarsh.Core.csproj" />
     <ProjectReference Include="..\Itarsh.Infrastructure\Itarsh.Infrastructure.csproj" />
+    <ProjectReference Include="..\Itarsh.Worker\Itarsh.Worker.csproj" />
   </ItemGroup>
 </Project>

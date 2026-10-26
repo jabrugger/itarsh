@@ -4,8 +4,10 @@ using Itarsh.Core.Abstractions;
 using Itarsh.Core.Services;
 using Itarsh.Desktop.Services;
 using Itarsh.Desktop.ViewModels;
+using Itarsh.Infrastructure.Content;
 using Itarsh.Infrastructure.FileSystem;
 using Itarsh.Infrastructure.Sqlite;
+using Itarsh.Worker;
 
 namespace Itarsh.Desktop;
 
@@ -13,6 +15,7 @@ public partial class App : Application
 {
     private SqliteConnectionFactory? _factory;
     private ThemeService? _themes;
+    private ContentWorker? _worker;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -40,14 +43,20 @@ public partial class App : Application
                 store,
                 new FileSystemEnumerator(new WindowsFileIdentityReader()),
                 new SqliteSearchService(_factory),
-                SystemClock.Instance);
+                SystemClock.Instance,
+                new SqliteContentSearchService(_factory));
+
+            var queue = new SqliteContentQueueStore(_factory);
+            _worker = new ContentWorker(queue, new ContentExtractor(), new ContentWorkerOptions());
+            await _worker.StartAsync();
 
             var folderPicker = new FolderPickerService();
             var viewModel = new MainViewModel(
                 catalog,
                 folderPicker,
                 new ConfirmationService(),
-                new ExclusionsDialogService(catalog, folderPicker));
+                new ExclusionsDialogService(catalog, folderPicker),
+                _worker);
             var window = new MainWindow(_themes) { DataContext = viewModel };
 
             MainWindow = window;
@@ -69,6 +78,14 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        try
+        {
+            _worker?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+        catch (Exception)
+        {
+        }
+
         _themes?.Dispose();
         _factory?.Dispose();
         base.OnExit(e);

@@ -108,6 +108,7 @@
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
 
             <TextBox Style="{StaticResource SearchBox}"
@@ -116,7 +117,16 @@
                      Text="{Binding SearchText, UpdateSourceTrigger=PropertyChanged}"
                      AutomationProperties.Name="Buscar archivos" />
 
-            <Button Grid.Column="1"
+            <ComboBox Grid.Column="1"
+                      ItemsSource="{Binding SearchScopes}"
+                      SelectedItem="{Binding SelectedSearchScope}"
+                      DisplayMemberPath="Name"
+                      Width="160"
+                      Margin="8,0,0,0"
+                      ToolTip="Buscar por nombres/rutas o por el texto de los documentos"
+                      AutomationProperties.Name="Alcance de la búsqueda" />
+
+            <Button Grid.Column="2"
                     Style="{StaticResource GhostButton}"
                     Command="{Binding RefreshCommand}"
                     ToolTip="Volver a buscar"
@@ -251,6 +261,17 @@
                                 </DataTemplate>
                             </DataGridTemplateColumn.CellTemplate>
                         </DataGridTemplateColumn>
+                        <DataGridTemplateColumn Header="Fragmento" Width="1.3*" MinWidth="180">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <controls:HighlightTextBlock SourceText="{Binding SnippetText}"
+                                                                 Spans="{Binding SnippetHighlights}"
+                                                                 TextTrimming="CharacterEllipsis"
+                                                                 Foreground="{DynamicResource MutedBrush}"
+                                                                 ToolTip="{Binding SnippetText}" />
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
                         <DataGridTemplateColumn Header="Carpeta" Width="1.2*" MinWidth="150">
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
@@ -373,6 +394,11 @@
                 <TextBlock Text="{Binding StatusMessage}"
                            TextTrimming="CharacterEllipsis"
                            Foreground="{DynamicResource MutedBrush}" />
+                <TextBlock Text="{Binding IndexStatusText}"
+                           TextTrimming="CharacterEllipsis"
+                           Foreground="{DynamicResource MutedBrush}"
+                           FontSize="11"
+                           Margin="0,2,0,0" />
                 <ProgressBar IsIndeterminate="True"
                              Margin="0,7,0,0"
                              Visibility="{Binding IsScanning, Converter={StaticResource BoolToVisibility}}" />
@@ -382,6 +408,12 @@
                         Orientation="Horizontal"
                         Margin="16,0,0,0"
                         VerticalAlignment="Center">
+                <Button Content="Pausar / reanudar contenido"
+                        Command="{Binding PauseIndexCommand}"
+                        Style="{StaticResource GhostButton}"
+                        Padding="10,5"
+                        Margin="0,0,10,0"
+                        ToolTip="Detener o reanudar la extracción en segundo plano" />
                 <TextBlock Text="{Binding ScannedFiles, StringFormat={}{0:N0} archivos recorridos · }"
                            VerticalAlignment="Center"
                            Foreground="{DynamicResource MutedBrush}"

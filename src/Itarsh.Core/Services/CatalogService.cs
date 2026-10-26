@@ -15,17 +15,20 @@ public sealed class CatalogService
     private readonly ICatalogStore _store;
     private readonly IFileEnumerator _enumerator;
     private readonly ISearchService _search;
+    private readonly IContentSearchService? _contentSearch;
     private readonly IClock _clock;
 
     public CatalogService(
         ICatalogStore store,
         IFileEnumerator enumerator,
         ISearchService search,
-        IClock clock)
+        IClock clock,
+        IContentSearchService? contentSearch = null)
     {
         _store = store;
         _enumerator = enumerator;
         _search = search;
+        _contentSearch = contentSearch;
         _clock = clock;
     }
 
@@ -64,6 +67,22 @@ public sealed class CatalogService
 
     public Task<SearchPage> SearchAsync(SearchQuery query, CancellationToken cancellationToken = default) =>
         _search.SearchAsync(query.Clamp(), cancellationToken);
+
+    public Task<ContentSearchResult> SearchContentAsync(
+        ContentSearchQuery query,
+        CancellationToken cancellationToken = default) =>
+        _contentSearch is null
+            ? Task.FromResult(ContentSearchResult.Empty(TimeSpan.Zero))
+            : _contentSearch.SearchAsync(query.Clamp(), cancellationToken);
+
+    public Task<IReadOnlyDictionary<Guid, ContentSnippet>> LoadContentSnippetsAsync(
+        IReadOnlyList<SearchHit> hits,
+        ContentSearchQuery query,
+        CancellationToken cancellationToken = default) =>
+        _contentSearch is null
+            ? Task.FromResult<IReadOnlyDictionary<Guid, ContentSnippet>>(
+                new Dictionary<Guid, ContentSnippet>())
+            : _contentSearch.LoadSnippetsAsync(hits, query.Clamp(), cancellationToken);
 
     public async Task<ScanReport> ScanAsync(
         Guid rootId,

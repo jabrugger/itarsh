@@ -3,6 +3,7 @@
     <Project Path="src/Itarsh.Core/Itarsh.Core.csproj" />
     <Project Path="src/Itarsh.Desktop/Itarsh.Desktop.csproj" />
     <Project Path="src/Itarsh.Infrastructure/Itarsh.Infrastructure.csproj" />
+    <Project Path="src/Itarsh.Worker/Itarsh.Worker.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Itarsh.Tests/Itarsh.Tests.csproj" />

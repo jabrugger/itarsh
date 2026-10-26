@@ -80,3 +80,87 @@ BEGIN
 END;
 
 INSERT INTO app_meta (key, value) VALUES ('fts5_trigram', '1');
+
+-- Contenido extraído. Un documento lógico por archivo; el texto se guarda
+-- comprimido con Brotli y FTS5 lo lee a través de una vista externa.
+CREATE TABLE IF NOT EXISTS file_content (
+    document_seq      INTEGER NOT NULL PRIMARY KEY,
+    file_id           BLOB    NOT NULL UNIQUE REFERENCES files (id) ON DELETE CASCADE,
+    content_version   INTEGER NOT NULL,
+    extractor_version INTEGER NOT NULL,
+    storage_version   INTEGER NOT NULL,
+    codec             TEXT    NOT NULL,
+    state             TEXT    NOT NULL,
+    text_blob         BLOB    NULL,
+    text_bytes        INTEGER NOT NULL DEFAULT 0,
+    page_count        INTEGER NOT NULL DEFAULT 0,
+    reason            TEXT    NULL,
+    indexed_utc       INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_file_content_state ON file_content (state);
+CREATE INDEX IF NOT EXISTS ix_file_content_version ON file_content (file_id, content_version);
+
+CREATE VIEW IF NOT EXISTS content_text AS
+SELECT document_seq, itarsh_inflate_brotli(text_blob) AS text
+  FROM file_content
+ WHERE state = 'processed' AND text_blob IS NOT NULL;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS content_fts USING fts5 (
+    text,
+    content = 'content_text',
+    content_rowid = 'document_seq',
+    tokenize = 'unicode61 remove_diacritics 2',
+    detail = full,
+    columnsize = 1
+);
+
+CREATE TRIGGER IF NOT EXISTS file_content_fts_ai
+AFTER INSERT ON file_content
+WHEN new.state = 'processed'
+BEGIN
+    INSERT INTO content_fts (rowid, text)
+    SELECT document_seq, text FROM content_text WHERE document_seq = new.document_seq;
+END;
+
+CREATE TRIGGER IF NOT EXISTS file_content_fts_bd
+BEFORE DELETE ON file_content
+WHEN old.state = 'processed'
+BEGIN
+    INSERT INTO content_fts (content_fts, rowid, text)
+    SELECT 'delete', document_seq, text FROM content_text WHERE document_seq = old.document_seq;
+END;
+
+CREATE TRIGGER IF NOT EXISTS file_content_fts_bu
+BEFORE UPDATE OF text_blob, state ON file_content
+WHEN old.state = 'processed'
+BEGIN
+    INSERT INTO content_fts (content_fts, rowid, text)
+    SELECT 'delete', document_seq, text FROM content_text WHERE document_seq = old.document_seq;
+END;
+
+CREATE TRIGGER IF NOT EXISTS file_content_fts_au
+AFTER UPDATE OF text_blob, state ON file_content
+WHEN new.state = 'processed'
+BEGIN
+    INSERT INTO content_fts (rowid, text)
+    SELECT document_seq, text FROM content_text WHERE document_seq = new.document_seq;
+END;
+
+CREATE TABLE IF NOT EXISTS content_queue (
+    file_id           BLOB    NOT NULL REFERENCES files (id) ON DELETE CASCADE,
+    content_version   INTEGER NOT NULL,
+    extractor_version INTEGER NOT NULL,
+    state             TEXT    NOT NULL,
+    attempts          INTEGER NOT NULL DEFAULT 0,
+    available_utc     INTEGER NOT NULL,
+    reason            TEXT    NULL,
+    created_utc       INTEGER NOT NULL,
+    updated_utc       INTEGER NOT NULL,
+    PRIMARY KEY (file_id, content_version, extractor_version)
+);
+
+CREATE INDEX IF NOT EXISTS ix_content_queue_state ON content_queue (state, available_utc);
+CREATE INDEX IF NOT EXISTS ix_content_queue_file ON content_queue (file_id);
+
+INSERT INTO app_meta (key, value) VALUES ('content_index_version', '1');

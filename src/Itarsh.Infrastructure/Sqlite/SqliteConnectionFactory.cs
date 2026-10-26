@@ -1,3 +1,4 @@
+using Itarsh.Infrastructure.Content;
 using Microsoft.Data.Sqlite;
 
 namespace Itarsh.Infrastructure.Sqlite;
@@ -41,6 +42,13 @@ public sealed class SqliteConnectionFactory : IDisposable
 
         var connection = new SqliteConnection(_connectionString);
         connection.Open();
+
+        // Toda conexión que pueda leer la vista de contenido necesita la
+        // función de descompresión, incluso las del pool y las de sólo lectura.
+        connection.CreateFunction<byte[], string?>(
+            "itarsh_inflate_brotli",
+            ContentCompression.DecompressBrotliText,
+            isDeterministic: true);
 
         using var command = connection.CreateCommand();
         command.CommandText = $"PRAGMA foreign_keys = ON; PRAGMA busy_timeout = {_busyTimeoutMilliseconds};";

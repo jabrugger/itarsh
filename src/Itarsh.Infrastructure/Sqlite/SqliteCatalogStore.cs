@@ -1,4 +1,5 @@
 using Itarsh.Core.Abstractions;
+using Itarsh.Core.Content;
 using Itarsh.Core.Model;
 using Itarsh.Core.Scanning;
 using Itarsh.Core.Text;
@@ -415,6 +416,60 @@ public sealed class SqliteCatalogStore : ICatalogStore
                     value.Value = update.Identity;
                     id.Value = SqliteValues.Blob(update.Id);
                     await identity.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            using (var deleteContent = connection.CreateCommand())
+            using (var enqueue = connection.CreateCommand())
+            {
+                deleteContent.Transaction = transaction;
+                deleteContent.CommandText = """
+                    DELETE FROM file_content WHERE file_id = $id;
+                    DELETE FROM content_queue WHERE file_id = $id;
+                    """;
+                var deleteId = deleteContent.Add("$id", null);
+
+                enqueue.Transaction = transaction;
+                enqueue.CommandText = """
+                    INSERT OR IGNORE INTO content_queue (
+                        file_id, content_version, extractor_version, state, attempts,
+                        available_utc, reason, created_utc, updated_utc)
+                    SELECT $id, $version, $extractor, 'pending', 0,
+                           $now, NULL, $now, $now
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM file_content
+                          WHERE file_id = $id
+                            AND content_version = $version
+                            AND extractor_version = $extractor);
+                    """;
+                var enqueueId = enqueue.Add("$id", null);
+                var enqueueVersion = enqueue.Add("$version", null);
+                enqueue.Add("$extractor", ContentIndexVersions.ExtractorVersion);
+                enqueue.Add("$now", SqliteValues.ToTicks(observedUtc));
+
+                foreach (var change in batch.Changes)
+                {
+                    var supported = ContentSupport.Supports(change.File.Extension);
+
+                    if (change.Kind == ScanChangeKind.Updated)
+                    {
+                        deleteId.Value = SqliteValues.Blob(change.Id);
+                        await deleteContent.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    else if (change.Kind == ScanChangeKind.Renamed && !supported)
+                    {
+                        deleteId.Value = SqliteValues.Blob(change.Id);
+                        await deleteContent.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    }
+
+                    if (supported && (change.Kind == ScanChangeKind.Added
+                        || change.Kind == ScanChangeKind.Updated
+                        || change.Kind == ScanChangeKind.Restored))
+                    {
+                        enqueueId.Value = SqliteValues.Blob(change.Id);
+                        enqueueVersion.Value = change.ContentVersion;
+                        await enqueue.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    }
                 }
             }
 

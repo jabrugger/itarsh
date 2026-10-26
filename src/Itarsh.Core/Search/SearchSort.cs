@@ -5,3 +5,9 @@ public enum SearchSort
     Name,
     ModifiedDesc
 }
+
+public enum SearchScope
+{
+    NamePath,
+    Content
+}

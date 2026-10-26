@@ -1,11 +1,13 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using Itarsh.Core.Content;
 using Itarsh.Core.Model;
 using Itarsh.Core.Scanning;
 using Itarsh.Core.Search;
 using Itarsh.Core.Services;
 using Itarsh.Desktop.Services;
+using Itarsh.Worker;
 
 namespace Itarsh.Desktop.ViewModels;
 
@@ -17,23 +19,31 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private readonly IFolderPicker _folderPicker;
     private readonly IConfirmationService _confirmation;
     private readonly IExclusionsDialog _exclusionsDialog;
+    private readonly ContentWorker? _worker;
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly System.Threading.Timer? _indexTimer;
 
     private CancellationTokenSource? _searchCts;
     private CancellationTokenSource? _scanCts;
     private SearchCursor? _nextCursor;
+    private ContentSearchCursor? _nextContentCursor;
     private string _searchText = string.Empty;
     private RootFilterOption _selectedRootFilter = RootFilterOption.All;
+    private SearchScopeOption _selectedSearchScope = SearchScopeOption.Default[0];
     private CatalogRoot? _selectedScanRoot;
     private TypeFilter _selectedTypeFilter;
     private SearchResultItem? _selectedResult;
     private string _statusMessage = "Listo.";
     private string _resultSummary = string.Empty;
+    private string _indexStatusText = string.Empty;
     private bool _isScanning;
     private bool _isSearching;
     private bool _isLoadingMore;
+    private bool _isIndexPaused;
     private bool _hasMore;
     private int _scannedFiles;
+    private int _contentPending;
+    private int _contentIndexed;
     private int _queryVersion;
     private bool _suppressSearch;
     private bool _disposed;
@@ -42,12 +52,14 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         CatalogService catalog,
         IFolderPicker folderPicker,
         IConfirmationService confirmation,
-        IExclusionsDialog exclusionsDialog)
+        IExclusionsDialog exclusionsDialog,
+        ContentWorker? worker = null)
     {
         _catalog = catalog;
         _folderPicker = folderPicker;
         _confirmation = confirmation;
         _exclusionsDialog = exclusionsDialog;
+        _worker = worker;
         _selectedTypeFilter = TypeFilters[0];
 
         AddRootCommand = new AsyncRelayCommand(AddRootAsync, () => !IsScanning);
@@ -57,8 +69,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         ManageExclusionsCommand = new RelayCommand(ShowExclusions, () => !IsScanning && SelectedScanRoot is not null);
         RefreshCommand = new AsyncRelayCommand(RefreshAsync);
         LoadMoreCommand = new AsyncRelayCommand(LoadMoreAsync, () => CanLoadMore);
+        PauseIndexCommand = new RelayCommand(ToggleIndexPause, () => _worker is not null);
         OpenCommand = new RelayCommand(OpenSelected, () => SelectedResult is not null);
         RevealCommand = new RelayCommand(RevealSelected, () => SelectedResult is not null);
+
+        if (_worker is not null)
+        {
+            _indexTimer = new System.Threading.Timer(
+                _ => _ = RefreshIndexStatusAsync(),
+                null,
+                TimeSpan.Zero,
+                TimeSpan.FromSeconds(2));
+        }
     }
 
     public ObservableCollection<CatalogRoot> Roots { get; } = [];
@@ -68,6 +90,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public ObservableCollection<SearchResultItem> Results { get; } = [];
 
     public IReadOnlyList<TypeFilter> TypeFilters => ViewModels.TypeFilter.Default;
+
+    public IReadOnlyList<SearchScopeOption> SearchScopes => SearchScopeOption.Default;
 
     public AsyncRelayCommand AddRootCommand { get; }
 
@@ -82,6 +106,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public AsyncRelayCommand RefreshCommand { get; }
 
     public AsyncRelayCommand LoadMoreCommand { get; }
+
+    public RelayCommand PauseIndexCommand { get; }
 
     public RelayCommand OpenCommand { get; }
 
@@ -113,6 +139,20 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             {
                 StartSearch(debounce: false);
             }
+        }
+    }
+
+    public SearchScopeOption SelectedSearchScope
+    {
+        get => _selectedSearchScope;
+        set
+        {
+            if (value is null || !SetProperty(ref _selectedSearchScope, value))
+            {
+                return;
+            }
+
+            StartSearch(debounce: false);
         }
     }
 
@@ -165,6 +205,18 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     {
         get => _resultSummary;
         private set => SetProperty(ref _resultSummary, value);
+    }
+
+    public string IndexStatusText
+    {
+        get => _indexStatusText;
+        private set => SetProperty(ref _indexStatusText, value);
+    }
+
+    public bool IsIndexPaused
+    {
+        get => _isIndexPaused;
+        private set => SetProperty(ref _isIndexPaused, value);
     }
 
     public bool IsScanning
@@ -233,6 +285,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             await ReloadRootsAsync(scanRootId: null, filterRootId: null);
             await StartSearchAsync(debounce: false);
+            await RefreshIndexStatusAsync();
         }
         catch (Exception exception)
         {
@@ -241,6 +294,66 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     }
 
     public Task RefreshAsync() => StartSearchAsync(debounce: false);
+
+    private void ToggleIndexPause()
+    {
+        if (_worker is null)
+        {
+            return;
+        }
+
+        if (_worker.IsPaused)
+        {
+            _worker.Resume();
+            IsIndexPaused = false;
+            StatusMessage = "Indexación de contenido reanudada.";
+        }
+        else
+        {
+            _worker.Pause();
+            IsIndexPaused = true;
+            StatusMessage = "Indexación de contenido en pausa. La búsqueda por nombres sigue disponible.";
+        }
+
+        PauseIndexCommand.RaiseCanExecuteChanged();
+    }
+
+    private async Task RefreshIndexStatusAsync()
+    {
+        if (_worker is null || _disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            var status = await _worker.GetStatusAsync(_lifetime.Token);
+
+            if (_disposed)
+            {
+                return;
+            }
+
+            _contentPending = status.Outstanding;
+            _contentIndexed = status.Completed;
+            IndexStatusText = status.Outstanding > 0
+                ? status.Processing > 0
+                    ? $"Contenido: {status.Completed:N0} listos · {status.Processing:N0} procesando · " +
+                      $"{status.Pending:N0} pendientes"
+                    : $"Contenido: {status.Completed:N0} listos · {status.Pending:N0} pendientes"
+                : $"Contenido: {status.Completed:N0} listos · {status.NoText:N0} sin texto · " +
+                  $"{status.LimitedOrFailed:N0} limitados/fallidos";
+
+            IsIndexPaused = _worker.IsPaused;
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception exception)
+        {
+            IndexStatusText = $"Contenido: no se pudo consultar el estado ({exception.Message})";
+        }
+    }
 
     public async Task LoadMoreAsync()
     {
@@ -254,6 +367,30 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         try
         {
+            if (SelectedSearchScope.Scope == SearchScope.Content)
+            {
+                if (_nextContentCursor is not { } contentCursor)
+                {
+                    return;
+                }
+
+                var contentPage = await _catalog.SearchContentAsync(
+                    BuildContentQuery(contentCursor),
+                    _lifetime.Token);
+
+                if (version != _queryVersion)
+                {
+                    return;
+                }
+
+                Append(contentPage.Hits);
+                _nextContentCursor = contentPage.NextCursor;
+                HasMore = contentPage.HasMore;
+                UpdateContentSummary(contentPage);
+                await LoadSnippetsAsync(contentPage.Hits, version, _lifetime.Token);
+                return;
+            }
+
             if (_nextCursor is not { } cursor)
             {
                 return;
@@ -336,6 +473,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         {
             var progress = new Progress<int>(count => ScannedFiles = count);
             var report = await _catalog.ScanAsync(root.Id, progress, scanCts.Token);
+
+            if (_worker is not null)
+            {
+                await _worker.BackfillAsync(scanCts.Token);
+            }
 
             StatusMessage = FormatReport(report);
             await ReloadRootsAsync(root.Id, SelectedRootFilter.RootId);
@@ -490,6 +632,65 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         Cursor = cursor
     };
 
+    private ContentSearchQuery BuildContentQuery(ContentSearchCursor? cursor) => new()
+    {
+        Text = SearchText,
+        RootId = SelectedRootFilter.RootId,
+        Extensions = SelectedTypeFilter.Extensions,
+        Cursor = cursor
+    };
+
+    private async Task LoadSnippetsAsync(
+        IReadOnlyList<SearchHit> hits,
+        int version,
+        CancellationToken cancellationToken)
+    {
+        if (hits.Count == 0 || _disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            var snippets = await _catalog.LoadContentSnippetsAsync(
+                hits,
+                BuildContentQuery(cursor: null),
+                cancellationToken);
+
+            if (version != _queryVersion || cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            foreach (var item in Results)
+            {
+                if (snippets.TryGetValue(item.Entry.Id, out var snippet))
+                {
+                    item.SetSnippet(snippet);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception exception)
+        {
+            if (version == _queryVersion)
+            {
+                StatusMessage = $"No se pudieron cargar los fragmentos: {exception.Message}";
+            }
+        }
+    }
+
+    private void UpdateContentSummary(ContentSearchResult page)
+    {
+        var pending = page.Pending > 0 ? $" · {page.Pending:N0} pendientes" : string.Empty;
+        var more = page.HasMore ? " · hay más" : string.Empty;
+        ResultSummary =
+            $"{Results.Count:N0} resultados · {page.Indexed:N0} indexados{pending}{more} · " +
+            $"{page.Elapsed.TotalMilliseconds:N0} ms";
+    }
+
     private void StartSearch(bool debounce) => _ = StartSearchAsync(debounce);
 
     private Task StartSearchAsync(bool debounce)
@@ -525,7 +726,41 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             IsSearching = true;
             HasMore = false;
             _nextCursor = null;
+            _nextContentCursor = null;
             Results.Clear();
+
+            if (SelectedSearchScope.Scope == SearchScope.Content)
+            {
+                var contentPage = await _catalog.SearchContentAsync(
+                    BuildContentQuery(cursor: null),
+                    cancellationToken);
+
+                if (version != _queryVersion || cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                Append(contentPage.Hits);
+                _nextContentCursor = contentPage.NextCursor;
+                HasMore = contentPage.HasMore;
+                UpdateContentSummary(contentPage);
+
+                if (contentPage.Hits.Count == 0)
+                {
+                    StatusMessage = contentPage.Pending > 0
+                        ? $"Sin coincidencias en lo ya indexado. Hay {contentPage.Pending:N0} archivo(s) pendientes de indexar."
+                        : "Sin coincidencias de contenido.";
+                }
+                else if (contentPage.Pending > 0)
+                {
+                    StatusMessage = $"Hay {contentPage.Pending:N0} archivo(s) pendientes de indexar; los resultados pueden crecer.";
+                }
+
+                // Los resultados ya están enlazados; los fragmentos se cargan
+                // después y no bloquean la primera página.
+                await LoadSnippetsAsync(contentPage.Hits, version, cancellationToken);
+                return;
+            }
 
             var page = await _catalog.SearchAsync(BuildQuery(cursor: null), cancellationToken);
 
@@ -637,6 +872,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
         _disposed = true;
         _lifetime.Cancel();
+        _indexTimer?.Dispose();
         _searchCts?.Cancel();
         _scanCts?.Cancel();
         _searchCts?.Dispose();

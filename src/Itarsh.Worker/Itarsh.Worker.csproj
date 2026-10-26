@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Itarsh.Worker</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Itarsh.Core\Itarsh.Core.csproj" />
+    <ProjectReference Include="..\Itarsh.Infrastructure\Itarsh.Infrastructure.csproj" />
+  </ItemGroup>
+</Project>

@@ -6,20 +6,47 @@ using Itarsh.Core.Text;
 
 namespace Itarsh.Desktop.ViewModels;
 
-public sealed class SearchResultItem
+public sealed class SearchResultItem : ObservableObject
 {
+    private string _snippetText = string.Empty;
+    private IReadOnlyList<TextMatch> _snippetHighlights = Array.Empty<TextMatch>();
+
     public SearchResultItem(SearchHit hit, IReadOnlyList<string> highlightTokens)
     {
         Entry = hit.Entry;
         MatchField = hit.MatchField;
-        NameHighlights = SearchText.FindMatches(hit.Entry.Name, highlightTokens);
+        NameHighlights = hit.MatchField == MatchField.Content
+            ? Array.Empty<TextMatch>()
+            : SearchText.FindMatches(hit.Entry.Name, highlightTokens);
+
+        if (hit.Snippet is { } snippet)
+        {
+            SetSnippet(snippet);
+        }
     }
 
     public CatalogEntry Entry { get; }
 
     public MatchField MatchField { get; }
 
+    public bool IsContentMatch => MatchField == MatchField.Content;
+
     public IReadOnlyList<TextMatch> NameHighlights { get; }
+
+    public string SnippetText => _snippetText;
+
+    public IReadOnlyList<TextMatch> SnippetHighlights => _snippetHighlights;
+
+    public bool HasSnippet => !string.IsNullOrEmpty(_snippetText);
+
+    public void SetSnippet(ContentSnippet snippet)
+    {
+        _snippetText = snippet.Text;
+        _snippetHighlights = snippet.Highlights;
+        OnPropertyChanged(nameof(SnippetText));
+        OnPropertyChanged(nameof(SnippetHighlights));
+        OnPropertyChanged(nameof(HasSnippet));
+    }
 
     public string Name => Entry.Name;
 
@@ -52,7 +79,12 @@ public sealed class SearchResultItem
 
     public string StateText => Entry.RootAvailable ? "Disponible" : "Raíz no disponible";
 
-    public string MatchText => MatchField == MatchField.Name ? "nombre" : "ruta";
+    public string MatchText => MatchField switch
+    {
+        MatchField.Name => "nombre",
+        MatchField.Path => "ruta",
+        _ => "contenido"
+    };
 
     private static string FormatSize(long bytes)
     {

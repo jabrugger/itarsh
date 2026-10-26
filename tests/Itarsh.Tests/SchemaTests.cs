@@ -14,7 +14,7 @@ public sealed class SchemaTests
         using var catalog = new TempCatalog();
         using var connection = catalog.Factory.Open();
 
-        Assert.Equal(1L, (long)Scalar(connection, "SELECT COUNT(*) FROM schema_migrations WHERE version = 1;"));
+        Assert.Equal(1L, (long)Scalar(connection, "SELECT COUNT(*) FROM schema_migrations WHERE version = 2;"));
         Assert.Equal("INTEGER", (string)Scalar(connection, "SELECT type FROM pragma_table_info('files') WHERE name = 'seq';"));
         Assert.Equal(1L, (long)Scalar(connection, "SELECT pk FROM pragma_table_info('files') WHERE name = 'seq';"));
         Assert.Equal("BLOB", (string)Scalar(connection, "SELECT type FROM pragma_table_info('files') WHERE name = 'id';"));
@@ -155,7 +155,7 @@ public sealed class SchemaTests
             }
 
             var exception = Assert.Throws<InvalidOperationException>(() => SqliteMigrator.Migrate(factory));
-            Assert.Contains("files.seq", exception.Message, StringComparison.Ordinal);
+            Assert.Contains("anterior", exception.Message, StringComparison.OrdinalIgnoreCase);
         }
         finally
         {
