@@ -2,6 +2,7 @@ using Itarsh.Core.Content;
 using Itarsh.Core.Search;
 using Itarsh.Infrastructure.Content;
 using Itarsh.Infrastructure.Sqlite;
+using Microsoft.Data.Sqlite;
 
 namespace Itarsh.Worker;
 
@@ -92,7 +93,10 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
         {
             await Task.WhenAll(_workers).WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
         }
-        catch (Exception exception) when (exception is OperationCanceledException or TimeoutException)
+        catch (Exception exception) when (exception is OperationCanceledException
+            or TimeoutException
+            or SqliteException
+            or IOException)
         {
         }
 
@@ -134,6 +138,24 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
             try
             {
                 await ProcessAsync(job, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                await _queue.DeferAsync(
+                    job,
+                    "Procesamiento interrumpido.",
+                    retry: true,
+                    _options.MaxAttempts,
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                await _queue.DeferAsync(
+                    job,
+                    exception.Message,
+                    retry: true,
+                    _options.MaxAttempts,
+                    CancellationToken.None).ConfigureAwait(false);
             }
             finally
             {
@@ -247,7 +269,14 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
         }
 
         _lastCheckpoint = DateTime.UtcNow;
-        await _queue.CheckpointAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            await _queue.CheckpointAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is SqliteException or IOException)
+        {
+        }
     }
 
     private async Task DelayAsync(CancellationToken cancellationToken)

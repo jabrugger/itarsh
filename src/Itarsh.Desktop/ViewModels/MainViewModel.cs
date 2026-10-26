@@ -637,7 +637,8 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         Text = SearchText,
         RootId = SelectedRootFilter.RootId,
         Extensions = SelectedTypeFilter.Extensions,
-        Cursor = cursor
+        Cursor = cursor,
+        Limit = 10
     };
 
     private async Task LoadSnippetsAsync(
