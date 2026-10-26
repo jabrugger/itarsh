@@ -36,6 +36,7 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
     private readonly ContentWorkerOptions _options;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Process _process = Process.GetCurrentProcess();
+    private readonly object _processGate = new();
     private readonly object _measurementsGate = new();
     private readonly Queue<ContentWorkMeasurement> _measurements = new();
     private Task[] _workers = Array.Empty<Task>();
@@ -464,13 +465,16 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
 
     private ContentMemorySample SampleMemory()
     {
-        _process.Refresh();
+        lock (_processGate)
+        {
+            _process.Refresh();
 
-        return new ContentMemorySample(
-            _process.WorkingSet64,
-            _process.PrivateMemorySize64,
-            GC.GetTotalMemory(forceFullCollection: false),
-            GC.GetTotalAllocatedBytes(precise: false));
+            return new ContentMemorySample(
+                _process.WorkingSet64,
+                _process.PrivateMemorySize64,
+                GC.GetTotalMemory(forceFullCollection: false),
+                GC.GetTotalAllocatedBytes(precise: false));
+        }
     }
 
     private static FileAvailability Inspect(ContentQueueJob job)
