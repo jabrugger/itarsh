@@ -21,5 +21,6 @@
     <ProjectReference Include="..\..\src\Itarsh.Core\Itarsh.Core.csproj" />
     <ProjectReference Include="..\..\src\Itarsh.Infrastructure\Itarsh.Infrastructure.csproj" />
     <ProjectReference Include="..\..\src\Itarsh.Desktop\Itarsh.Desktop.csproj" />
+    <ProjectReference Include="..\..\tools\Itarsh.Bench\Itarsh.Bench.csproj" />
   </ItemGroup>
 </Project>

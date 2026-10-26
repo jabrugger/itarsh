@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using Itarsh.Bench.Content;
 using Itarsh.Core.Abstractions;
 using Itarsh.Core.Scanning;
 using Itarsh.Core.Search;
@@ -7,6 +8,11 @@ using Itarsh.Core.Services;
 using Itarsh.Infrastructure.FileSystem;
 using Itarsh.Infrastructure.Sqlite;
 using Microsoft.Data.Sqlite;
+
+if (args.Any(argument => argument.Equals("--content", StringComparison.Ordinal)))
+{
+    return await ContentBenchmark.RunAsync(args);
+}
 
 var options = BenchOptions.Parse(args);
 
@@ -23,6 +29,7 @@ if (options.ShowHelp)
           --overwrite        Permite usar una base existente con --db.
           --runs N           Repeticiones por consulta (por defecto 8).
           --keep             Conserva la carpeta temporal al terminar.
+          --content RUTA     Analiza EPUB y compara almacenamiento de contenido.
           --help             Muestra esta ayuda.
         """);
     return 0;
