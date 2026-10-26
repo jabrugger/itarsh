@@ -10,7 +10,7 @@ TeleVault descarga. NomiFix organiza. Itarsh encuentra.
 
 Primera versión con correcciones de identidad y uso: el catálogo distingue archivos iguales salvo acentos, recupera archivos que reaparecen, no inventa renombrados por tamaño y fecha, permite recorrer todos los resultados y busca en todas las carpetas por defecto.
 
-Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 2 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. También se completa la interfaz básica: quitar raíces, cancelar escaneos, exclusiones por raíz y resaltado de coincidencias. La suite tiene 142 pruebas.
+Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 2 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. También se completa la interfaz básica: quitar raíces, cancelar escaneos, exclusiones por raíz y resaltado de coincidencias. La suite tiene 145 pruebas.
 
 ## Requisitos
 
@@ -243,7 +243,7 @@ No se mide caché del sistema operativo realmente fría: abrir una conexión nue
 
 **Cola persistente**
 
-Estados: `pending`, `processing`, `completed`, `failed`. La clave es `(file_id, content_version, extractor_version)`. Al iniciar, los trabajos `processing` vuelven a `pending`. Los errores transitorios se reintentan con backoff hasta tres intentos; los archivos inválidos, sin texto, limitados o cifrados quedan terminales y no se reintentan indefinidamente. `content_queue` y `file_content` se eliminan en cascada al quitar una raíz. Los archivos ausentes o excluidos no aparecen en resultados de contenido, pero conservan su texto si la raíz se desconecta.
+Estados: `pending`, `processing`, `completed`, `failed`. La clave es `(file_id, content_version, extractor_version)`. Al iniciar, los trabajos `processing` vuelven a `pending` y recuperan el intento consumido. Una interrupción voluntaria también devuelve el trabajo a `pending` sin gastar reintentos. Los errores transitorios se reintentan con backoff hasta tres intentos; los archivos inválidos, sin texto, limitados o cifrados quedan terminales y no se reintentan indefinidamente. Antes y después de extraer se comparan tamaño y fecha del archivo; si cambió, no se publica el resultado. Los errores al consultar la cola se reintentan con una demora y se muestran en el estado de indexación. `content_queue` y `file_content` se eliminan en cascada al quitar una raíz. Los archivos ausentes o excluidos no aparecen en resultados de contenido, pero conservan su texto si la raíz se desconecta.
 
 **Versionado**
 
