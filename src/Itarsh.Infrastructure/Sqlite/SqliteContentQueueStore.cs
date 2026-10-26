@@ -340,6 +340,27 @@ public sealed class SqliteContentQueueStore : IContentIndexStatus
         }
     }
 
+    /// <summary>
+    /// Reconstruye el índice FTS leyendo el texto comprimido de la vista, sin
+    /// volver a abrir los originales.
+    /// </summary>
+    public async Task RebuildIndexAsync(CancellationToken cancellationToken = default)
+    {
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            using var connection = _factory.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "INSERT INTO content_fts (content_fts) VALUES ('rebuild');";
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
     public async Task<ContentIndexStatus> GetStatusAsync(CancellationToken cancellationToken = default)
     {
         using var connection = _factory.Open();

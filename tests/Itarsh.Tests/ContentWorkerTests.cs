@@ -49,6 +49,9 @@ public sealed class ContentWorkerTests
 
         var snippets = await content.LoadSnippetsAsync(page.Hits, query);
         Assert.Contains("alfa", snippets[hit.Entry.Id].Text, StringComparison.OrdinalIgnoreCase);
+
+        await queue.RebuildIndexAsync();
+        Assert.Single((await content.SearchAsync(query)).Hits);
     }
 
     [Fact]
