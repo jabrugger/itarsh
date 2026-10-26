@@ -10,7 +10,7 @@ TeleVault descarga. NomiFix organiza. Itarsh encuentra.
 
 Primera versión con correcciones de identidad y uso: el catálogo distingue archivos iguales salvo acentos, recupera archivos que reaparecen, no inventa renombrados por tamaño y fecha, permite recorrer todos los resultados y busca en todas las carpetas por defecto.
 
-Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 1 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. También se completa la interfaz básica: quitar raíces, cancelar escaneos, exclusiones por raíz y resaltado de coincidencias. La suite tiene 107 pruebas.
+Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 1 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. También se completa la interfaz básica: quitar raíces, cancelar escaneos, exclusiones por raíz y resaltado de coincidencias. La suite tiene 130 pruebas.
 
 ## Requisitos
 
@@ -153,37 +153,85 @@ Medición sobre `c:\temp\test_catalogo` (100 PDF, 142,7 MB), con 20 repeticiones
 
 Es una colección chica: sirve para comprobar el comportamiento real de nombres, extensiones y escaneo, no para extrapolar el rendimiento a una biblioteca grande.
 
-### Banco de contenido EPUB
+### Banco de contenido EPUB y PDF
 
-El mismo ejecutable tiene un modo para analizar almacenamiento de contenido. Siempre lee los EPUB sin modificarlos y crea bases nuevas en una carpeta de salida:
+El mismo ejecutable tiene un modo para analizar almacenamiento e indexación de contenido. Lee los originales sin modificarlos y crea bases nuevas en una carpeta de salida:
 
 ```powershell
-dotnet run -c Release --project tools/Itarsh.Bench -- --content "RUTA_EPUB" --sample 60 --seed 12345 --out "RUTA_SALIDA" --keep
+dotnet run -c Release --project tools/Itarsh.Bench -- --content "RUTA" --sample 60 --seed 12345 --out "RUTA_SALIDA" --keep
 ```
 
-La extracción sigue el `spine` del OPF, respeta el orden de lectura, ignora scripts, estilos y recursos no textuales, y no hace OCR. Un EPUB se guarda como un único documento; las frases pueden cruzar sus capítulos. Las extracciones incompletas por límites no se insertan como si fueran completas.
+La entrada puede contener EPUB y PDF. `--sample 0` procesa todo; `--seed` fija la muestra; `--keep` conserva la corrida. `--runs` y `--warmup` controlan las repeticiones; `--blocks` fija los tamaños de bloque; `--skip-concurrency` omite el escenario de recuperación. La ayuda completa está en `--help`. Para una muestra de dos carpetas se pueden usar uniones o enlaces del sistema de archivos en una carpeta temporal, sin copiar los originales.
 
-Bases comparadas:
+**Extracción EPUB**
+
+- Sigue el `manifest` y el `spine` del OPF en orden de lectura. Un recurso del spine se procesa una sola vez.
+- Incluye `linear="no"` como contenido auxiliar; así se pueden encontrar notas, apéndices o respuestas. Se registran la cantidad de secciones auxiliares y sus bytes.
+- La navegación declarada con `properties="nav"` y los recursos del manifest que no están en el spine quedan fuera: portada, audio, fuentes, imágenes y tablas de contenido.
+- Ignora `script`, `style`, `head`, `svg` y `noscript`. Si un XHTML no es XML válido, usa un extractor de respaldo y lo informa.
+- Los nombres internos del ZIP se comparan de forma sensible a mayúsculas, con `/` como separador y sin reglas de rutas de Windows. `..` se resuelve como URI, no con `Path.GetFullPath`.
+- Las secciones se separan con un token improbable (`itarshsectionboundary`) para que FTS no invente frases entre secciones independientes. El token se descarta al construir fragmentos.
+- Un EPUB válido sin texto (por ejemplo, sólo imágenes) queda como **sin texto**, no como fallo.
+
+**Extracción PDF**
+
+- Usa PdfPig 0.1.16 (Apache-2.0, motor administrado; https://github.com/UglyToad/PdfPig). No hay OCR ni dependencias nativas.
+- Extrae texto por página, conserva la cantidad de páginas y un offset de texto por página en `pages.csv`. Ese offset no se indexa.
+- Distingue procesado, sin texto, limitado, cifrado/no accesible y fallo real. El tiempo se controla entre páginas: PdfPig no permite interrumpir una página individual.
+- No garantiza un orden de lectura correcto en PDF con columnas, tablas o texto superpuesto. Es una limitación del formato y del extractor.
+
+**Bases comparadas**
 
 | Base | Almacenamiento | Índice |
 | --- | --- | --- |
 | A | texto UTF-8 sin comprimir | ninguno |
 | B | texto UTF-8 sin comprimir | FTS5 `unicode61` con contenido externo |
 | C | sin texto | sólo FTS5 `unicode61` contentless |
-| D | texto comprimido con zlib en SQLite | FTS5 `unicode61` contentless |
+| D1 | texto comprimido con zlib en `documents` | FTS5 `unicode61` contentless-delete |
+| D2 | texto comprimido con zlib en `documents` | FTS5 `unicode61` external-content sobre una vista |
 | E | texto UTF-8 sin comprimir | FTS5 `trigram` con contenido externo |
 
-Las bases B, C y D usan `unicode61 remove_diacritics 2` y `detail=full` para conservar posiciones de frase. E usa `trigram remove_diacritics 2`: sus búsquedas son de subcadena y no son equivalentes a las de palabra. Los fragmentos de D se calculan descomprimiendo sólo los resultados de la página; no se vuelve a leer el EPUB.
+B, C, D1 y D2 usan `unicode61 remove_diacritics 2`, `detail=full` y `columnsize=1` para conservar posiciones de frase y el ranking BM25. E usa `trigram`: sus consultas son de subcadena y no son equivalentes a palabra o frase.
 
-Límites por archivo: 256 MB de EPUB, 32 MB por entrada descomprimida, 512 MB de descompresión acumulada, 64 MB de texto, 2.000 ítems de spine, 10.000 entradas ZIP y 60 s. Si se supera uno, el archivo queda como limitado y no se usa para las bases.
+**D1** guarda el BLOB comprimido y un índice contentless-delete. Los fragmentos se construyen descomprimiendo sólo los resultados de la página. La reconstrucción del índice se hace con código propio: `delete-all` y reinserción desde el texto comprimido, sin volver a leer los originales. La tabla contentless no admite `rebuild` de FTS5. En todas las bases el índice se mantiene desde el código, no con triggers, para medir el costo real de cada operación.
 
-El pico de espacio temporal y la memoria del proceso no se miden de forma fiable. No hay OCR ni extracción fuera del texto del spine.
+**D2** registra una función escalar `itarsh_inflate` en cada conexión, expone `documents_text` como vista (`seq`, texto descomprimido) y declara esa vista como contenido externo de FTS5. `snippet()` y `highlight()` leen la vista, por lo que descomprimen bajo demanda. La función se registra también en conexiones reutilizadas del pool. La actualización se hace en una transacción: baja del índice con el texto viejo, cambio del BLOB, alta con el texto nuevo. `rebuild` de FTS5 funciona sobre la vista.
 
-La corrida escribe `documents.csv`, `bases.csv`, `queries.csv`, `snippets.csv` y `summary.md` en la carpeta de salida, que debe quedar fuera del repositorio o dentro de una carpeta ignorada. `--sample 0` procesa toda la colección; `--seed` fija la muestra; `--keep` conserva la corrida.
+`highlight()` devuelve el texto completo con marcas; `snippet()` devuelve una ventana. Para frases y consultas de varios términos, `snippet()` no garantiza que la ventana contenga todos los términos. El banco lo verifica y, cuando falla, lee el texto de la vista y elige la ventana con el mismo criterio que D1. La estrategia usada queda en `queries.csv`.
+
+**Consultas y fragmentos**
+
+El contrato es acotado: palabra, varias palabras, frase, prefijo y subcadena. No es un parser de FTS5 ni de SQL. Los términos se generan desde el corpus, se pliegan y se citan; las consultas se verifican contra un comparador independiente que no reutiliza el generador de fragmentos.
+
+Los fragmentos buscan palabras completas, no subcadenas dentro de otra palabra. Una frase debe aparecer como frase; varios términos pueden producir hasta dos ventanas acotadas. Los rangos se calculan sobre el texto original y se mantienen válidos con emojis y marcas combinadas. El texto no se interpreta como HTML: se muestra tal como se extrajo.
+
+**Compresión y bloques**
+
+Se comparan zlib y Brotli (calidades 5 y 9) sobre el documento completo y sobre bloques de 32 y 64 KiB. Los tamaños de bloque son bytes UTF-8 y los cortes se mueven al inicio de un carácter para no partir secuencias. La unidad de índice FTS sigue siendo un documento por libro: no se cambia a un documento por bloque. Brotli q11 se probó en una muestra exploratoria y se descartó por su costo de compresión.
+
+`blocks.csv` mide el mecanismo real de localización sin un índice por bloque: descomprimir bloques en orden y buscar el término hasta encontrarlo. Un término en el último bloque no ahorra trabajo frente a descomprimir todo. Indexar bloques cambiaría las frases que cruzan límites, el largo de documento y BM25; no se implementó como base.
+
+**Concurrencia y recuperación**
+
+El escenario usa una copia de D1. Busca en un hilo mientras inserta, actualiza y elimina lotes acotados, y luego cancela la búsqueda. Después lanza un proceso hijo que inserta documentos sintéticos y lo termina de forma abrupta; reabre la base con conexiones nuevas, comprueba `PRAGMA integrity_check`, busca coincidencias obsoletas, reconstruye el índice desde el texto comprimido y vuelve a comprobar. No toca procesos ni bases ajenas.
+
+**Límites y recursos**
+
+- 256 MB por EPUB, 512 MB por PDF, 32 MB por entrada descomprimida, 512 MB de descompresión acumulada, 64 MB de texto, 2.000 ítems de spine, 10.000 entradas ZIP, 5.000 páginas PDF y 60 s por archivo.
+- Una extracción que alcanza un límite queda como **limitada**; no se inserta como si fuera completa.
+- Las bases se miden después del checkpoint normal, después de `optimize` y después de `VACUUM`. WAL, SHM y journal se informan por separado. En D1/D2, el tiempo de construcción incluye la compresión; `CompressionTime` la separa.
+- El espacio se informa en bytes exactos en los CSV y en KiB/MiB/GiB en la consola. La atribución por tabla usa `dbstat`; si no está disponible, se informa el tamaño lógico y se indica en `atribucion_paginas_exacta`.
+- Memoria y CPU se muestrean cada 50 ms; el pico es observado, no absoluto. El pico de carpeta también es muestreado.
+- El corpus extraído se escribe en una carpeta temporal `corpus/`, se procesa documento por documento y se elimina al terminar. Nunca se conserva todo el corpus descomprimido en memoria.
+
+La corrida escribe `documents.csv`, `pages.csv`, `sizes.csv`, `bases.csv`, `compression.csv`, `blocks.csv`, `queries.csv`, `snippets.csv`, `checks.csv`, `resources.csv` y `summary.md` en la carpeta de salida, que debe quedar fuera del repositorio o dentro de una carpeta ignorada. Los informes pueden contener rutas de la colección: no se publican.
+
+No se mide caché del sistema operativo realmente fría: abrir una conexión nueva no vacía la caché del sistema. Los tiempos corresponden a una máquina y un corpus concretos y no se extrapolan como garantía para colecciones mayores.
 
 ## Limitaciones conocidas
 
-- No se extrae texto de documentos: la búsqueda usa sólo nombre y ruta.
+- La aplicación todavía no extrae ni busca contenido: el banco de EPUB/PDF es una herramienta de medición, no el futuro `Itarsh.Worker`. La búsqueda de la interfaz sigue usando nombre y ruta.
+- El banco no implementa capítulos o bloques como unidad FTS; sólo mide compresión por bloques y el costo de localizar el bloque. Tampoco implementa OCR, detección de columnas ni corrección de orden de lectura en PDF.
 - No hay vista previa, miniaturas ni proceso `Itarsh.Worker`.
 - No hay integración con NomiFix ni con TeleVault.
 - El escaneo se inicia manualmente; `FileSystemWatcher` todavía no programa trabajos.
