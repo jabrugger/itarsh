@@ -336,6 +336,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
             _contentPending = status.Outstanding;
             _contentIndexed = status.Completed;
+
+            if (!string.IsNullOrWhiteSpace(status.Error))
+            {
+                IndexStatusText = $"Contenido: {status.Error}";
+                return;
+            }
+
             IndexStatusText = status.Outstanding > 0
                 ? status.Processing > 0
                     ? $"Contenido: {status.Completed:N0} listos · {status.Processing:N0} procesando · " +

@@ -20,7 +20,7 @@ public sealed record ContentWorkerOptions
 /// </summary>
 public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
 {
-    private readonly SqliteContentQueueStore _queue;
+    private readonly IContentQueueStore _queue;
     private readonly IContentExtractor _extractor;
     private readonly ContentWorkerOptions _options;
     private readonly CancellationTokenSource _lifetime = new();
@@ -29,9 +29,10 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
     private bool _started;
     private int _active;
     private DateTime _lastCheckpoint = DateTime.UtcNow;
+    private string? _lastError;
 
     public ContentWorker(
-        SqliteContentQueueStore queue,
+        IContentQueueStore queue,
         IContentExtractor extractor,
         ContentWorkerOptions options)
     {
@@ -75,8 +76,11 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
         RaiseStatusChanged();
     }
 
-    public Task<ContentIndexStatus> GetStatusAsync(CancellationToken cancellationToken = default) =>
-        _queue.GetStatusAsync(cancellationToken);
+    public async Task<ContentIndexStatus> GetStatusAsync(CancellationToken cancellationToken = default)
+    {
+        var status = await _queue.GetStatusAsync(cancellationToken).ConfigureAwait(false);
+        return status with { Error = _lastError };
+    }
 
     public async ValueTask DisposeAsync()
     {
@@ -125,14 +129,23 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
             {
                 return;
             }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                _lastError = $"No se pudo consultar la cola: {exception.Message}";
+                RaiseStatusChanged();
+                await DelayAsync(cancellationToken).ConfigureAwait(false);
+                continue;
+            }
 
             if (job is null)
             {
+                _lastError = null;
                 await DelayAsync(cancellationToken).ConfigureAwait(false);
                 await CheckpointIfDueAsync(cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
+            _lastError = null;
             Interlocked.Increment(ref _active);
 
             try
@@ -141,11 +154,9 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
             }
             catch (OperationCanceledException)
             {
-                await _queue.DeferAsync(
+                await _queue.ReleaseAsync(
                     job,
                     "Procesamiento interrumpido.",
-                    retry: true,
-                    _options.MaxAttempts,
                     CancellationToken.None).ConfigureAwait(false);
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)
@@ -167,12 +178,12 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
 
     private async Task ProcessAsync(ContentQueueJob job, CancellationToken cancellationToken)
     {
-        if (!File.Exists(job.FullPath))
+        if (!IsUnchanged(job))
         {
             await _queue.DeferAsync(
                 job,
-                "El archivo no está disponible en este momento.",
-                retry: true,
+                "El archivo cambió o no está disponible desde el escaneo; requiere un nuevo escaneo.",
+                retry: false,
                 _options.MaxAttempts,
                 CancellationToken.None).ConfigureAwait(false);
             return;
@@ -188,11 +199,9 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
-            await _queue.DeferAsync(
+            await _queue.ReleaseAsync(
                 job,
                 "Procesamiento interrumpido.",
-                retry: true,
-                _options.MaxAttempts,
                 CancellationToken.None).ConfigureAwait(false);
             return;
         }
@@ -238,11 +247,9 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
             }
             catch (OperationCanceledException)
             {
-                await _queue.DeferAsync(
+                await _queue.ReleaseAsync(
                     job,
                     "Procesamiento interrumpido.",
-                    retry: true,
-                    _options.MaxAttempts,
                     CancellationToken.None).ConfigureAwait(false);
                 return;
             }
@@ -258,7 +265,26 @@ public sealed class ContentWorker : IContentIndexStatus, IAsyncDisposable
             }
         }
 
+        if (!IsUnchanged(job))
+        {
+            await _queue.DeferAsync(
+                job,
+                "El archivo cambió durante la extracción; se descartó el resultado y requiere un nuevo escaneo.",
+                retry: false,
+                _options.MaxAttempts,
+                CancellationToken.None).ConfigureAwait(false);
+            return;
+        }
+
         await _queue.CompleteAsync(job, result, compressed, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private static bool IsUnchanged(ContentQueueJob job)
+    {
+        var file = new FileInfo(job.FullPath);
+        return file.Exists
+            && file.Length == job.SizeBytes
+            && file.LastWriteTimeUtc.Ticks == job.ModifiedTicks;
     }
 
     private async Task CheckpointIfDueAsync(CancellationToken cancellationToken)

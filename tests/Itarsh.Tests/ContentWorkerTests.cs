@@ -399,6 +399,89 @@ public sealed class ContentWorkerTests
             TimeSpan.FromSeconds(10));
     }
 
+    [Fact]
+    public async Task InterruptedWorkDoesNotConsumeRetryBudget()
+    {
+        using var catalog = new TempCatalog();
+        var folder = catalog.CreateFolder("libros");
+        WriteEpub(Path.Combine(folder, "libro.epub"), "texto interrumpido");
+
+        var service = CreateCatalog(catalog);
+        var root = await service.AddRootAsync(folder);
+        await service.ScanAsync(root.Id);
+
+        var queue = new SqliteContentQueueStore(catalog.Factory);
+
+        for (var attempt = 1; attempt <= 3; attempt++)
+        {
+            var extractor = new BlockingExtractor();
+            var worker = new ContentWorker(
+                queue,
+                extractor,
+                new ContentWorkerOptions { PollInterval = TimeSpan.FromMilliseconds(20) });
+            await worker.StartAsync();
+            await extractor.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await worker.DisposeAsync();
+
+            var status = await queue.GetStatusAsync();
+            Assert.Equal(1, status.Pending);
+            Assert.Equal(
+                0L,
+                Scalar(catalog.Factory, "SELECT attempts FROM content_queue;"));
+        }
+    }
+
+    [Fact]
+    public async Task FileChangedDuringExtractionIsNotPublished()
+    {
+        using var catalog = new TempCatalog();
+        var folder = catalog.CreateFolder("libros");
+        var path = Path.Combine(folder, "libro.epub");
+        WriteEpub(path, "contenido viejo");
+
+        var service = CreateCatalog(catalog);
+        var root = await service.AddRootAsync(folder);
+        await service.ScanAsync(root.Id);
+
+        var queue = new SqliteContentQueueStore(catalog.Factory);
+        var extractor = new BlockingExtractor();
+        await using var worker = new ContentWorker(
+            queue,
+            extractor,
+            new ContentWorkerOptions { PollInterval = TimeSpan.FromMilliseconds(20) });
+        await worker.StartAsync();
+        await extractor.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        WriteEpub(path, "contenido nuevo y distinto");
+        extractor.Release();
+
+        await WaitUntilAsync(
+            async () => (await queue.GetStatusAsync()).Outstanding == 0,
+            TimeSpan.FromSeconds(10));
+
+        var content = new SqliteContentSearchService(catalog.Factory);
+        Assert.Empty((await content.SearchAsync(new ContentSearchQuery { Text = "viejo" })).Hits);
+        Assert.Empty((await content.SearchAsync(new ContentSearchQuery { Text = "nuevo" })).Hits);
+        Assert.Equal(1L, Scalar(catalog.Factory, "SELECT COUNT(*) FROM content_queue WHERE state = 'failed';"));
+    }
+
+    [Fact]
+    public async Task WorkerReportsQueueErrorsInsteadOfStoppingSilently()
+    {
+        var queue = new FaultingQueue();
+        await using var worker = new ContentWorker(
+            queue,
+            new ContentExtractor(),
+            new ContentWorkerOptions { PollInterval = TimeSpan.FromMilliseconds(20) });
+        await worker.StartAsync();
+
+        await WaitUntilAsync(
+            async () => !string.IsNullOrEmpty((await worker.GetStatusAsync()).Error),
+            TimeSpan.FromSeconds(2));
+
+        Assert.Contains("cola", (await worker.GetStatusAsync()).Error, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static CatalogService CreateCatalog(TempCatalog catalog) => new(
         catalog.Store,
         new FileSystemEnumerator(new WindowsFileIdentityReader()),
@@ -473,4 +556,86 @@ internal sealed class NoopExclusions : IExclusionsDialog
     public void Show(CatalogRoot root)
     {
     }
+}
+
+internal sealed class BlockingExtractor : IContentExtractor
+{
+    private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public TaskCompletionSource Started { get; } =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public void Release() => _release.TrySetResult();
+
+    public ContentExtractionResult Extract(
+        string path,
+        ContentLimits limits,
+        CancellationToken cancellationToken = default)
+    {
+        Started.TrySetResult();
+        _release.Task.Wait(cancellationToken);
+
+        const string text = "contenido viejo";
+        var content = new ExtractedContent(
+            path,
+            ContentFormat.Epub,
+            "prueba",
+            string.Empty,
+            text,
+            1024,
+            Encoding.UTF8.GetByteCount(text),
+            1,
+            0,
+            0,
+            0,
+            0,
+            Array.Empty<int>(),
+            Array.Empty<string>(),
+            TimeSpan.Zero);
+
+        return new ContentExtractionResult(
+            ContentExtractionStatus.Processed,
+            path,
+            ContentFormat.Epub,
+            1024,
+            content,
+            string.Empty,
+            TimeSpan.Zero,
+            0);
+    }
+}
+
+internal sealed class FaultingQueue : IContentQueueStore
+{
+    public Task ResetProcessingAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+    public Task<int> BackfillAsync(CancellationToken cancellationToken = default) => Task.FromResult(0);
+
+    public Task<ContentQueueJob?> ClaimNextAsync(CancellationToken cancellationToken = default) =>
+        throw new InvalidOperationException("cola no disponible");
+
+    public Task<bool> CompleteAsync(
+        ContentQueueJob job,
+        ContentExtractionResult result,
+        byte[]? compressedText,
+        CancellationToken cancellationToken = default) => Task.FromResult(false);
+
+    public Task DeferAsync(
+        ContentQueueJob job,
+        string reason,
+        bool retry,
+        int maxAttempts,
+        CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+    public Task ReleaseAsync(
+        ContentQueueJob job,
+        string reason,
+        CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+    public Task ReleaseProcessingAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+    public Task CheckpointAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+    public Task<ContentIndexStatus> GetStatusAsync(CancellationToken cancellationToken = default) =>
+        Task.FromResult(ContentIndexStatus.Empty);
 }

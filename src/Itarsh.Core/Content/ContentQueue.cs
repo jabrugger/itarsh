@@ -23,4 +23,40 @@ public sealed record ContentQueueJob(
     string FullPath,
     string RelativePath,
     string Extension,
-    int Attempts);
+    int Attempts,
+    long SizeBytes,
+    long ModifiedTicks);
+
+public interface IContentQueueStore
+{
+    Task ResetProcessingAsync(CancellationToken cancellationToken = default);
+
+    Task<int> BackfillAsync(CancellationToken cancellationToken = default);
+
+    Task<ContentQueueJob?> ClaimNextAsync(CancellationToken cancellationToken = default);
+
+    Task<bool> CompleteAsync(
+        ContentQueueJob job,
+        ContentExtractionResult result,
+        byte[]? compressedText,
+        CancellationToken cancellationToken = default);
+
+    Task DeferAsync(
+        ContentQueueJob job,
+        string reason,
+        bool retry,
+        int maxAttempts,
+        CancellationToken cancellationToken = default);
+
+    Task ReleaseAsync(
+        ContentQueueJob job,
+        string reason,
+        CancellationToken cancellationToken = default);
+
+    Task ReleaseProcessingAsync(CancellationToken cancellationToken = default);
+
+    Task CheckpointAsync(CancellationToken cancellationToken = default);
+
+    Task<Itarsh.Core.Search.ContentIndexStatus> GetStatusAsync(
+        CancellationToken cancellationToken = default);
+}

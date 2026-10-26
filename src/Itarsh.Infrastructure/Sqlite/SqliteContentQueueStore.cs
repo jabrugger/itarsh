@@ -10,7 +10,7 @@ namespace Itarsh.Infrastructure.Sqlite;
 /// Cola persistente y publicación atómica de contenido. La extracción y la
 /// compresión ocurren fuera de estas transacciones.
 /// </summary>
-public sealed class SqliteContentQueueStore : IContentIndexStatus
+public sealed class SqliteContentQueueStore : IContentQueueStore, IContentIndexStatus
 {
     private readonly SqliteConnectionFactory _factory;
     private readonly SemaphoreSlim _writeGate = new(1, 1);
@@ -30,7 +30,8 @@ public sealed class SqliteContentQueueStore : IContentIndexStatus
             using var command = connection.CreateCommand();
             command.CommandText = """
                 UPDATE content_queue
-                   SET state = 'pending', reason = NULL, updated_utc = $now
+                   SET state = 'pending', attempts = MAX(0, attempts - 1),
+                       reason = NULL, updated_utc = $now
                  WHERE state = 'processing';
                 """;
             command.Add("$now", SqliteValues.ToTicks(DateTimeOffset.UtcNow));
@@ -98,7 +99,8 @@ public sealed class SqliteContentQueueStore : IContentIndexStatus
                 select.Transaction = transaction;
                 select.CommandText = """
                     SELECT q.file_id, f.seq, q.content_version, q.extractor_version,
-                           f.relative_path, f.extension, r.path, q.attempts
+                           f.relative_path, f.extension, r.path, q.attempts,
+                           f.size_bytes, f.modified_utc
                       FROM content_queue q
                       JOIN files f ON f.id = q.file_id
                       JOIN roots r ON r.id = f.root_id
@@ -133,7 +135,9 @@ public sealed class SqliteContentQueueStore : IContentIndexStatus
                     Path.Combine(rootPath, relativePath),
                     relativePath,
                     reader.GetString(5),
-                    reader.GetInt32(7));
+                    reader.GetInt32(7),
+                    reader.GetInt64(8),
+                    reader.GetInt64(9));
             }
 
             using (var update = connection.CreateCommand())
@@ -301,6 +305,43 @@ public sealed class SqliteContentQueueStore : IContentIndexStatus
         }
     }
 
+    /// <summary>Interrupción voluntaria: no consume el presupuesto de errores.</summary>
+    public async Task ReleaseAsync(
+        ContentQueueJob job,
+        string reason,
+        CancellationToken cancellationToken = default)
+    {
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+
+        try
+        {
+            using var connection = _factory.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                UPDATE content_queue
+                   SET state = 'pending',
+                       attempts = MAX(0, attempts - 1),
+                       available_utc = $now,
+                       reason = $reason,
+                       updated_utc = $now
+                 WHERE file_id = $id
+                   AND content_version = $version
+                   AND extractor_version = $extractor
+                   AND state = 'processing';
+                """;
+            command.Add("$now", SqliteValues.ToTicks(DateTimeOffset.UtcNow));
+            command.Add("$reason", reason);
+            command.Add("$id", SqliteValues.Blob(job.FileId));
+            command.Add("$version", job.ContentVersion);
+            command.Add("$extractor", job.ExtractorVersion);
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
     public async Task ReleaseProcessingAsync(CancellationToken cancellationToken = default)
     {
         await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -311,7 +352,8 @@ public sealed class SqliteContentQueueStore : IContentIndexStatus
             using var command = connection.CreateCommand();
             command.CommandText = """
                 UPDATE content_queue
-                   SET state = 'pending', updated_utc = $now
+                   SET state = 'pending', attempts = MAX(0, attempts - 1),
+                       updated_utc = $now
                  WHERE state = 'processing';
                 """;
             command.Add("$now", SqliteValues.ToTicks(DateTimeOffset.UtcNow));

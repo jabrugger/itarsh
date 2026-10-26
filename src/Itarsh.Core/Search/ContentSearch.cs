@@ -79,6 +79,8 @@ public sealed record ContentIndexStatus(
 {
     public int Outstanding => Pending + Processing;
 
+    public string? Error { get; init; }
+
     public static ContentIndexStatus Empty { get; } = new(0, 0, 0, 0, 0);
 }
 
