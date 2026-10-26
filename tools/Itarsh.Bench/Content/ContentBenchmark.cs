@@ -1052,7 +1052,8 @@ public static class ContentBenchmark
             "escalar registrada por conexión; FTS5 external-content lee la vista.");
         builder.AppendLine(
             "- Los fragmentos de D1 se construyen descomprimiendo sólo los resultados de la página. " +
-            "Las consultas de D2 usan `snippet()` nativo; una sola ventana puede no cubrir todos los " +
+            "D2 usa `snippet()` nativo para palabra y prefijo, y selección propia sobre el texto de la " +
+            "vista para frase y varios términos; una sola ventana nativa puede no cubrir todos los " +
             "términos de una consulta multi-palabra.");
         builder.AppendLine(
             "- Las búsquedas de E son de subcadena (trigram) y no son equivalentes a palabra o frase.");
