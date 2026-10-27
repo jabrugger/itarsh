@@ -10,7 +10,7 @@ TeleVault descarga. NomiFix organiza. Itarsh encuentra.
 
 Primera versión con correcciones de identidad y uso: el catálogo distingue archivos iguales salvo acentos, recupera archivos que reaparecen, no inventa renombrados por tamaño y fecha, permite recorrer todos los resultados y busca en todas las carpetas por defecto.
 
-Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 2 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. También se completa la interfaz básica: quitar raíces, cancelar escaneos, exclusiones por raíz y resaltado de coincidencias. La suite tiene 150 pruebas.
+Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 2 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. También se completa la interfaz básica: quitar raíces, cancelar escaneos, exclusiones por raíz y resaltado de coincidencias. La suite tiene 171 pruebas.
 
 ## Requisitos
 
@@ -250,6 +250,21 @@ Estados: `pending`, `processing`, `completed`, `failed`. La clave es `(file_id, 
 `ContentWorker` registra una `ContentWorkMeasurement` por trabajo con tiempos de extracción, compresión, verificación y publicación, y muestras de working set, memoria privada, heap administrado y bytes asignados antes de cada etapa. `RecentMeasurements` conserva las últimas 4.096 mediciones; no se persisten. Los valores son lecturas del proceso completo, no de un documento aislado: sirven para ubicar el documento y la etapa que concentran el consumo, no como un pico exacto por archivo.
 
 La verificación de compresión compara el Brotli descomprimido contra los bytes UTF-8 originales en bloques de 64 KiB. No crea una segunda copia completa del texto y mantiene la comprobación de integridad.
+
+**Extracción de texto**
+
+El EPUB se recorre con `XmlReader` en streaming: no se materializa un `XDocument` por capítulo. Las entradas se leen en un `MemoryStream` pre-dimensionado y se decodifican sin `ToArray()`. La normalización se hace en una sola pasada sobre el `StringBuilder`, sin cadenas intermedias por reemplazo. El fallback para HTML no XML conserva las mismas reglas de etiquetas y decodificación.
+
+Medición aislada sobre los mismos 312 EPUB, sin búsquedas concurrentes:
+
+| Métrica | Antes | Después |
+| --- | ---: | ---: |
+| Asignaciones | 5.226,9 MB | **2.581,9 MB** (−50,6%) |
+| Tiempo de extracción | 5.873 ms | **2.927 ms** (−50,2%) |
+| Pico privado del proceso | 257,8 MB | **149,1 MB** (−42,2%) |
+| Texto | — | SHA-256 idéntico en los 312 |
+
+El PDF depende de `PdfPig`: `page.Text` concentra el 97,4% de las asignaciones medidas en 28 PDF (9,4 GB de 9,6 GB). Ese es el próximo objetivo de extracción; las copias propias del extractor de PDF son marginales.
 
 **Versionado**
 
