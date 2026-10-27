@@ -278,7 +278,9 @@ El PDF sigue en `PdfPig` 0.1.16 (Apache-2.0). La atribución corregida separa la
 
 `Page.Text` sólo concatena `Letters`; leer `Letters` directamente produce exactamente el mismo texto y las mismas asignaciones (23,1 MB). `ContentOrderTextExtractor` asigna 64,3 MB y coincide con el texto actual en 100 de 6.103 páginas. `GetWords` asigna 1.212,5 MB y coincide en 91 de 6.103. `ParsingOptions` no ofrece una opción pública para omitir rutas, imágenes o estructuras de página: `ClipPaths` ya está en `false` y `SkipMissingFonts` en `true`. Las asignaciones correlacionan 0,746 con caracteres/letras/operaciones, 0,058 con rutas y −0,159 con imágenes.
 
-La atribución por hilo se validó contra el total del proceso: 9.644,4 MB frente a 9.646,8 MB (0,03% de diferencia). No se aplicó una optimización de producción: el 97,2% del costo está dentro de PdfPig y las alternativas públicas no reducen asignaciones sin cambiar el texto. Un experimento separado con otra biblioteca de extracción de texto requeriría comparar texto, offsets y licencia.
+La atribución por hilo se validó contra el total del proceso: 9.644,4 MB frente a 9.646,8 MB (0,03% de diferencia). Las asignaciones son acumuladas, no memoria viva: el heap administrado vivo tuvo un pico de 105,0 MB (mediana 80,9 MB), por debajo del pico privado de 164,2 MB y del working set de 204,1 MB; no se interpreta esa diferencia como fuga ni como consumo nativo demostrado.
+
+No se aplicó una optimización de producción: el 97,2% del costo está dentro de PdfPig y las alternativas públicas no reducen asignaciones sin cambiar el texto. Un experimento separado con otra biblioteca de extracción de texto requeriría comparar texto, offsets y licencia.
 
 **Versionado**
 
