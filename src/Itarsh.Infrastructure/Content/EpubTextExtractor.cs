@@ -1,4 +1,5 @@
 using Itarsh.Core.Content;
+using System.Buffers;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
@@ -30,9 +31,11 @@ public static class EpubTextExtractor
         "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul"
     };
 
-    private static readonly Regex Whitespace = new(@"[ \t\f\v]+", RegexOptions.Compiled);
-    private static readonly Regex BlankLines = new(@"\n{3,}", RegexOptions.Compiled);
-    private static readonly Regex SpaceAroundNewline = new(" *\n *", RegexOptions.Compiled);
+    private static readonly HashSet<string> IgnoredElements = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "script", "style", "head", "svg", "noscript"
+    };
+
     private static readonly Regex ScriptOrStyle = new(
         @"<(script|style|head|svg|noscript)\b[^>]*>.*?</\1\s*>",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Singleline);
@@ -44,8 +47,30 @@ public static class EpubTextExtractor
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex AnyTag = new(@"<[^>]+>", RegexOptions.Compiled);
 
-    public static ContentExtractionResult Extract(string path, ContentLimits limits, CancellationToken cancellationToken)
+    private static readonly XmlReaderSettings XmlSettings = new()
     {
+        DtdProcessing = DtdProcessing.Prohibit,
+        XmlResolver = null,
+        MaxCharactersInDocument = 16_000_000,
+        IgnoreComments = true,
+        IgnoreProcessingInstructions = true
+    };
+
+    public static ContentExtractionResult Extract(string path, ContentLimits limits, CancellationToken cancellationToken) =>
+        Extract(path, limits, cancellationToken, stageObserver: null);
+
+    /// <summary>
+    /// Sobrecarga de diagnóstico: <paramref name="stageObserver"/> recibe el
+    /// nombre de la etapa y los bytes asignados en el hilo actual desde la
+    /// marca anterior. En producción se usa la sobrecarga sin observador.
+    /// </summary>
+    internal static ContentExtractionResult Extract(
+        string path,
+        ContentLimits limits,
+        CancellationToken cancellationToken,
+        Action<string, long>? stageObserver)
+    {
+        var meter = stageObserver is null ? null : new StageMeter(stageObserver);
         var stopwatch = Stopwatch.StartNew();
         var skipped = 0;
         var originalBytes = 0L;
@@ -87,6 +112,7 @@ public static class EpubTextExtractor
                 entries.TryAdd(NormalizeEntryName(entry.FullName), entry);
             }
 
+            meter?.Mark("index");
             var totalRead = 0L;
             var container = ReadTextEntry(
                 GetRequiredEntry(entries, "META-INF/container.xml"),
@@ -165,6 +191,8 @@ public static class EpubTextExtractor
                 .Descendants()
                 .FirstOrDefault(element => element.Name.LocalName == "language")
                 ?.Value ?? string.Empty;
+
+            meter?.Mark("metadata");
 
             // Un mismo recurso puede aparecer como lineal y auxiliar. Gana la
             // aparición lineal para no duplicar ni clasificar mal el contenido.
@@ -247,7 +275,9 @@ public static class EpubTextExtractor
                     ref totalRead,
                     isMetadata: false);
 
-                var (sectionText, usedFallback) = ExtractHtmlText(html);
+                meter?.Mark("read");
+
+                var (sectionText, usedFallback) = ExtractHtmlText(html, meter);
 
                 if (usedFallback)
                 {
@@ -282,6 +312,8 @@ public static class EpubTextExtractor
                     mainSections++;
                 }
 
+                meter?.Mark("append");
+
                 if (textBytes > limits.MaxTextBytes)
                 {
                     return Limit($"El texto extraído supera {limits.MaxTextBytes / 1024 / 1024} MB.");
@@ -310,6 +342,8 @@ public static class EpubTextExtractor
                 PageTextOffsets: Array.Empty<int>(),
                 warnings,
                 stopwatch.Elapsed);
+
+            meter?.Mark("final");
 
             return new ContentExtractionResult(
                 ContentExtractionStatus.Processed,
@@ -374,38 +408,52 @@ public static class EpubTextExtractor
         }
 
         using var stream = entry.Open();
-        using var memory = new MemoryStream();
-        var buffer = new byte[81920];
+        var capacity = entry.Length is > 0 and <= int.MaxValue ? (int)entry.Length : 0;
+        using var memory = new MemoryStream(capacity);
+        var buffer = ArrayPool<byte>.Shared.Rent(81920);
 
-        while (true)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            CheckTime(stopwatch, limits);
-
-            var read = stream.Read(buffer, 0, buffer.Length);
-
-            if (read <= 0)
+            while (true)
             {
-                break;
+                cancellationToken.ThrowIfCancellationRequested();
+                CheckTime(stopwatch, limits);
+
+                var read = stream.Read(buffer, 0, buffer.Length);
+
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                totalRead += read;
+
+                if (memory.Length + read > maxEntryBytes)
+                {
+                    throw new LimitReachedException($"La entrada {name} supera el límite de descompresión.");
+                }
+
+                if (totalRead > limits.MaxArchiveBytes)
+                {
+                    throw new LimitReachedException("La descompresión acumulada supera el límite del archivo.");
+                }
+
+                memory.Write(buffer, 0, read);
             }
 
-            totalRead += read;
+            var bytes = memory.GetBuffer().AsSpan(0, (int)memory.Length);
 
-            if (memory.Length + read > maxEntryBytes)
+            if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
             {
-                throw new LimitReachedException($"La entrada {name} supera el límite de descompresión.");
+                bytes = bytes[3..];
             }
 
-            if (totalRead > limits.MaxArchiveBytes)
-            {
-                throw new LimitReachedException("La descompresión acumulada supera el límite del archivo.");
-            }
-
-            memory.Write(buffer, 0, read);
+            return Encoding.UTF8.GetString(bytes);
         }
-
-        var text = Encoding.UTF8.GetString(memory.ToArray());
-        return text.Length > 0 && text[0] == '\uFEFF' ? text[1..] : text;
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     private static ZipArchiveEntry GetRequiredEntry(
@@ -422,75 +470,105 @@ public static class EpubTextExtractor
 
     private static XDocument ParseXml(string xml, string name)
     {
-        var settings = new XmlReaderSettings
-        {
-            DtdProcessing = DtdProcessing.Prohibit,
-            XmlResolver = null,
-            MaxCharactersInDocument = 16_000_000
-        };
-
         using var stringReader = new StringReader(xml);
-        using var reader = XmlReader.Create(stringReader, settings);
+        using var reader = XmlReader.Create(stringReader, XmlSettings);
         return XDocument.Load(reader, LoadOptions.PreserveWhitespace);
     }
 
-    private static (string Text, bool UsedFallback) ExtractHtmlText(string html)
+    /// <summary>
+    /// Recorre el XHTML con <see cref="XmlReader"/> y construye el texto sin
+    /// materializar el árbol de <see cref="XDocument"/>. La cobertura es la
+    /// misma que la del recorrido anterior: se omiten script/style/head/svg/
+    /// noscript, &lt;br&gt; separa con un salto y los bloques con dos.
+    /// </summary>
+    private static (string Text, bool UsedFallback) ExtractHtmlText(string html, StageMeter? meter)
     {
         try
         {
-            var document = ParseXml(html, "capítulo");
-            var builder = new StringBuilder();
+            var builder = new StringBuilder(Math.Min(html.Length, 64 * 1024));
+            using var stringReader = new StringReader(html);
+            using var reader = XmlReader.Create(stringReader, XmlSettings);
+            var skipDepth = -1;
 
-            if (document.Root is not null)
+            while (reader.Read())
             {
-                Walk(document.Root, builder);
+                if (skipDepth >= 0)
+                {
+                    if (reader.NodeType == XmlNodeType.EndElement && reader.Depth == skipDepth)
+                    {
+                        skipDepth = -1;
+                    }
+
+                    continue;
+                }
+
+                switch (reader.NodeType)
+                {
+                    case XmlNodeType.Element:
+                        var name = reader.LocalName;
+
+                        if (IgnoredElements.Contains(name))
+                        {
+                            if (!reader.IsEmptyElement)
+                            {
+                                skipDepth = reader.Depth;
+                            }
+
+                            break;
+                        }
+
+                        if (name.Equals("br", StringComparison.OrdinalIgnoreCase))
+                        {
+                            builder.Append('\n');
+
+                            if (!reader.IsEmptyElement)
+                            {
+                                skipDepth = reader.Depth;
+                            }
+
+                            break;
+                        }
+
+                        if (BlockElements.Contains(name))
+                        {
+                            builder.Append('\n');
+
+                            if (reader.IsEmptyElement)
+                            {
+                                builder.Append('\n');
+                            }
+                        }
+
+                        break;
+
+                    case XmlNodeType.EndElement:
+                        if (BlockElements.Contains(reader.LocalName))
+                        {
+                            builder.Append('\n');
+                        }
+
+                        break;
+
+                    case XmlNodeType.Text:
+                    case XmlNodeType.CDATA:
+                    case XmlNodeType.Whitespace:
+                    case XmlNodeType.SignificantWhitespace:
+                        builder.Append(reader.Value);
+                        break;
+                }
             }
 
-            return (Normalize(builder.ToString()), false);
+            meter?.Mark("xml");
+            var normalized = Normalize(builder);
+            meter?.Mark("normalize");
+
+            return (normalized, false);
         }
         catch (XmlException)
         {
-            return (ExtractHtmlWithRegex(html), true);
-        }
-    }
-
-    private static void Walk(XElement element, StringBuilder builder)
-    {
-        var name = element.Name.LocalName.ToLowerInvariant();
-
-        if (name is "script" or "style" or "head" or "svg" or "noscript")
-        {
-            return;
-        }
-
-        if (name == "br")
-        {
-            builder.Append('\n');
-            return;
-        }
-
-        var isBlock = BlockElements.Contains(name);
-
-        if (isBlock)
-        {
-            builder.Append('\n');
-        }
-
-        foreach (var node in element.Nodes())
-        {
-            if (node is XText text)
-            {
-                builder.Append(text.Value);
-            }
-            else if (node is XElement child)
-            {
-                Walk(child, builder);
-            }
-        }
-
-        if (isBlock)
-        {
-            builder.Append('\n');
+            var fallback = ExtractHtmlWithRegex(html);
+            meter?.Mark("fallback");
+            return (fallback, true);
         }
     }
 
@@ -503,16 +581,167 @@ public static class EpubTextExtractor
         return Normalize(WebUtility.HtmlDecode(withoutBlocks));
     }
 
-    private static string Normalize(string text)
+    /// <summary>
+    /// Normaliza en una sola pasada: saltos de línea uniformes, espacios
+    /// horizontales colapsados, sin espacios junto a saltos, como máximo una
+    /// línea en blanco y sin espacios en los extremos. Equivale a la cadena de
+    /// reemplazos anterior, pero sin crear una cadena intermedia por paso.
+    /// </summary>
+    internal static string Normalize(string text)
     {
-        var normalized = text
-            .Replace("\r\n", "\n", StringComparison.Ordinal)
-            .Replace('\r', '\n');
+        TrimBounds(text.AsSpan(), out var start, out var end);
 
-        normalized = Whitespace.Replace(normalized, " ");
-        normalized = SpaceAroundNewline.Replace(normalized, "\n");
-        normalized = BlankLines.Replace(normalized, "\n\n");
-        return normalized.Trim();
+        if (start == end)
+        {
+            return string.Empty;
+        }
+
+        var state = new NormalizeState(end - start);
+        state.Append(text.AsSpan(start, end - start));
+        return state.Build();
+    }
+
+    /// <summary>
+    /// Igual que la normalización de cadenas, pero recorre el
+    /// <see cref="StringBuilder"/> por bloques para no crear una copia completa
+    /// del texto antes de normalizar.
+    /// </summary>
+    internal static string Normalize(StringBuilder source)
+    {
+        TrimBounds(source, out var start, out var end);
+
+        if (start == end)
+        {
+            return string.Empty;
+        }
+
+        var state = new NormalizeState(end - start);
+        var position = 0;
+
+        foreach (var chunk in source.GetChunks())
+        {
+            var span = chunk.Span;
+            var from = Math.Max(start - position, 0);
+            var to = Math.Min(end - position, span.Length);
+
+            if (to > from)
+            {
+                state.Append(span.Slice(from, to - from));
+            }
+
+            position += span.Length;
+
+            if (position >= end)
+            {
+                break;
+            }
+        }
+
+        return state.Build();
+    }
+
+    private static void TrimBounds(ReadOnlySpan<char> text, out int start, out int end)
+    {
+        start = 0;
+
+        while (start < text.Length && char.IsWhiteSpace(text[start]))
+        {
+            start++;
+        }
+
+        end = text.Length;
+
+        while (end > start && char.IsWhiteSpace(text[end - 1]))
+        {
+            end--;
+        }
+    }
+
+    private static void TrimBounds(StringBuilder text, out int start, out int end)
+    {
+        start = 0;
+
+        while (start < text.Length && char.IsWhiteSpace(text[start]))
+        {
+            start++;
+        }
+
+        end = text.Length;
+
+        while (end > start && char.IsWhiteSpace(text[end - 1]))
+        {
+            end--;
+        }
+    }
+
+    private struct NormalizeState
+    {
+        private readonly StringBuilder _builder;
+        private bool _pendingSpace;
+        private int _newlineRun;
+        private bool _carriageReturn;
+
+        public NormalizeState(int capacity)
+        {
+            _builder = new StringBuilder(capacity);
+            _pendingSpace = false;
+            _newlineRun = 0;
+            _carriageReturn = false;
+        }
+
+        public void Append(ReadOnlySpan<char> span)
+        {
+            foreach (var c in span)
+            {
+                if (_carriageReturn)
+                {
+                    _carriageReturn = false;
+
+                    if (c == '\n')
+                    {
+                        continue;
+                    }
+                }
+
+                if (c == '\r')
+                {
+                    AppendNewline();
+                    _carriageReturn = true;
+                }
+                else if (c == '\n')
+                {
+                    AppendNewline();
+                }
+                else if (c is ' ' or '\t' or '\f' or '\v')
+                {
+                    _pendingSpace = true;
+                }
+                else
+                {
+                    if (_pendingSpace && _builder.Length > 0 && _newlineRun == 0)
+                    {
+                        _builder.Append(' ');
+                    }
+
+                    _pendingSpace = false;
+                    _builder.Append(c);
+                    _newlineRun = 0;
+                }
+            }
+        }
+
+        public readonly string Build() => _builder.ToString();
+
+        private void AppendNewline()
+        {
+            _pendingSpace = false;
+
+            if (_newlineRun < 2)
+            {
+                _builder.Append('\n');
+                _newlineRun++;
+            }
+        }
     }
 
     private static bool IsTextMedium(string mediaType, string href)

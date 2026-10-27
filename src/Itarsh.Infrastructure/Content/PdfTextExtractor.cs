@@ -14,8 +14,16 @@ namespace Itarsh.Infrastructure.Content;
 /// </summary>
 public static class PdfTextExtractor
 {
-    public static ContentExtractionResult Extract(string path, ContentLimits limits, CancellationToken cancellationToken)
+    public static ContentExtractionResult Extract(string path, ContentLimits limits, CancellationToken cancellationToken) =>
+        Extract(path, limits, cancellationToken, stageObserver: null);
+
+    internal static ContentExtractionResult Extract(
+        string path,
+        ContentLimits limits,
+        CancellationToken cancellationToken,
+        Action<string, long>? stageObserver)
     {
+        var meter = stageObserver is null ? null : new StageMeter(stageObserver);
         var stopwatch = Stopwatch.StartNew();
         var originalBytes = 0L;
 
@@ -64,6 +72,7 @@ public static class PdfTextExtractor
             {
             }
 
+            meter?.Mark("open");
             var text = new StringBuilder();
             var offsets = new List<int>(document.NumberOfPages);
             var pageBytes = 0L;
@@ -80,7 +89,10 @@ public static class PdfTextExtractor
                     return Limit($"La extracción superó el tiempo máximo de {limits.Timeout.TotalSeconds:N0} s.");
                 }
 
-                var pageText = Normalize(page.Text);
+                var rawPage = page.Text;
+                meter?.Mark("page");
+                var pageText = Normalize(rawPage);
+                meter?.Mark("normalize");
 
                 if (pageText.Length == 0)
                 {
@@ -98,6 +110,7 @@ public static class PdfTextExtractor
                 text.Append(pageText);
                 pageBytes += Encoding.UTF8.GetByteCount(pageText);
                 pagesWithText++;
+                meter?.Mark("append");
 
                 if (pageBytes > limits.MaxTextBytes)
                 {
@@ -141,6 +154,8 @@ public static class PdfTextExtractor
                 adjustedOffsets,
                 Array.Empty<string>(),
                 stopwatch.Elapsed);
+
+            meter?.Mark("final");
 
             return new ContentExtractionResult(
                 ContentExtractionStatus.Processed,
