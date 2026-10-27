@@ -7,6 +7,23 @@ using UglyToad.PdfPig.Exceptions;
 
 namespace Itarsh.Infrastructure.Content;
 
+internal sealed record PdfPageMeasurement(
+    int PageNumber,
+    long PageAllocatedBytes,
+    TimeSpan PageTime,
+    long TextAllocatedBytes,
+    TimeSpan TextTime,
+    long NormalizeAllocatedBytes,
+    TimeSpan NormalizeTime,
+    long AppendAllocatedBytes,
+    TimeSpan AppendTime,
+    int TextChars,
+    long TextBytes,
+    int LetterCount,
+    int PathCount,
+    int ImageCount,
+    int OperationCount);
+
 /// <summary>
 /// Extrae texto por página con PdfPig (Apache-2.0). No hace OCR.
 /// El tiempo se controla entre páginas: una página individual no se puede
@@ -15,17 +32,19 @@ namespace Itarsh.Infrastructure.Content;
 public static class PdfTextExtractor
 {
     public static ContentExtractionResult Extract(string path, ContentLimits limits, CancellationToken cancellationToken) =>
-        Extract(path, limits, cancellationToken, stageObserver: null);
+        Extract(path, limits, cancellationToken, stageObserver: null, pageObserver: null);
 
     internal static ContentExtractionResult Extract(
         string path,
         ContentLimits limits,
         CancellationToken cancellationToken,
-        Action<string, long>? stageObserver)
+        Action<string, long>? stageObserver,
+        Action<PdfPageMeasurement>? pageObserver = null)
     {
         var meter = stageObserver is null ? null : new StageMeter(stageObserver);
         var stopwatch = Stopwatch.StartNew();
         var originalBytes = 0L;
+        PdfDocument? document = null;
 
         ContentExtractionResult Fail(string message) =>
             new(ContentExtractionStatus.Failed, path, ContentFormat.Pdf, originalBytes, null, message, stopwatch.Elapsed, 0);
@@ -48,7 +67,7 @@ public static class PdfTextExtractor
                 return Limit($"PDF mayor que {limits.MaxPdfBytes / 1024 / 1024} MB.");
             }
 
-            using var document = PdfDocument.Open(path, new ParsingOptions
+            document = PdfDocument.Open(path, new ParsingOptions
             {
                 UseLenientParsing = true,
                 SkipMissingFonts = true
@@ -78,45 +97,169 @@ public static class PdfTextExtractor
             var pageBytes = 0L;
             var pagesWithText = 0;
             var pages = 0;
+            var measurePages = pageObserver is not null;
 
-            foreach (var page in document.GetPages())
+            var pagesEnumerable = document.GetPages();
+            meter?.Mark("pages");
+
+            using (var enumerator = pagesEnumerable.GetEnumerator())
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                pages++;
-
-                if (stopwatch.Elapsed > limits.Timeout)
+                while (true)
                 {
-                    return Limit($"La extracción superó el tiempo máximo de {limits.Timeout.TotalSeconds:N0} s.");
-                }
+                    cancellationToken.ThrowIfCancellationRequested();
 
-                var rawPage = page.Text;
-                meter?.Mark("page");
-                var pageText = Normalize(rawPage);
-                meter?.Mark("normalize");
+                    var pageAllocStart = 0L;
+                    var pageTimeStart = 0L;
 
-                if (pageText.Length == 0)
-                {
-                    offsets.Add(-1);
-                    continue;
-                }
+                    if (measurePages)
+                    {
+                        pageAllocStart = GC.GetAllocatedBytesForCurrentThread();
+                        pageTimeStart = Stopwatch.GetTimestamp();
+                    }
 
-                if (text.Length > 0)
-                {
-                    text.Append("\n\n");
-                    pageBytes += 2;
-                }
+                    if (!enumerator.MoveNext())
+                    {
+                        break;
+                    }
 
-                offsets.Add(text.Length);
-                text.Append(pageText);
-                pageBytes += Encoding.UTF8.GetByteCount(pageText);
-                pagesWithText++;
-                meter?.Mark("append");
+                    var page = enumerator.Current;
+                    var pageAllocated = 0L;
+                    var pageTime = TimeSpan.Zero;
 
-                if (pageBytes > limits.MaxTextBytes)
-                {
-                    return Limit($"El texto extraído supera {limits.MaxTextBytes / 1024 / 1024} MB.");
+                    if (measurePages)
+                    {
+                        pageAllocated = GC.GetAllocatedBytesForCurrentThread() - pageAllocStart;
+                        pageTime = Stopwatch.GetElapsedTime(pageTimeStart);
+                    }
+
+                    meter?.Mark("page");
+                    pages++;
+
+                    if (stopwatch.Elapsed > limits.Timeout)
+                    {
+                        return Limit($"La extracción superó el tiempo máximo de {limits.Timeout.TotalSeconds:N0} s.");
+                    }
+
+                    var textAllocStart = 0L;
+                    var textTimeStart = 0L;
+
+                    if (measurePages)
+                    {
+                        textAllocStart = GC.GetAllocatedBytesForCurrentThread();
+                        textTimeStart = Stopwatch.GetTimestamp();
+                    }
+
+                    var rawPage = page.Text;
+                    var textAllocated = 0L;
+                    var textTime = TimeSpan.Zero;
+
+                    if (measurePages)
+                    {
+                        textAllocated = GC.GetAllocatedBytesForCurrentThread() - textAllocStart;
+                        textTime = Stopwatch.GetElapsedTime(textTimeStart);
+                    }
+
+                    meter?.Mark("text");
+
+                    var normalizeAllocStart = 0L;
+                    var normalizeTimeStart = 0L;
+
+                    if (measurePages)
+                    {
+                        normalizeAllocStart = GC.GetAllocatedBytesForCurrentThread();
+                        normalizeTimeStart = Stopwatch.GetTimestamp();
+                    }
+
+                    var pageText = Normalize(rawPage);
+                    var normalizeAllocated = 0L;
+                    var normalizeTime = TimeSpan.Zero;
+
+                    if (measurePages)
+                    {
+                        normalizeAllocated = GC.GetAllocatedBytesForCurrentThread() - normalizeAllocStart;
+                        normalizeTime = Stopwatch.GetElapsedTime(normalizeTimeStart);
+                    }
+
+                    meter?.Mark("normalize");
+
+                    if (pageText.Length == 0)
+                    {
+                        offsets.Add(-1);
+                        pageObserver?.Invoke(new PdfPageMeasurement(
+                            page.Number,
+                            pageAllocated,
+                            pageTime,
+                            textAllocated,
+                            textTime,
+                            normalizeAllocated,
+                            normalizeTime,
+                            0,
+                            TimeSpan.Zero,
+                            0,
+                            0,
+                            page.Letters.Count,
+                            page.Paths.Count,
+                            page.NumberOfImages,
+                            page.Operations.Count));
+                        continue;
+                    }
+
+                    var appendAllocStart = 0L;
+                    var appendTimeStart = 0L;
+
+                    if (measurePages)
+                    {
+                        appendAllocStart = GC.GetAllocatedBytesForCurrentThread();
+                        appendTimeStart = Stopwatch.GetTimestamp();
+                    }
+
+                    if (text.Length > 0)
+                    {
+                        text.Append("\n\n");
+                        pageBytes += 2;
+                    }
+
+                    offsets.Add(text.Length);
+                    text.Append(pageText);
+                    var pageTextBytes = Encoding.UTF8.GetByteCount(pageText);
+                    pageBytes += pageTextBytes;
+                    pagesWithText++;
+
+                    var appendAllocated = 0L;
+                    var appendTime = TimeSpan.Zero;
+
+                    if (measurePages)
+                    {
+                        appendAllocated = GC.GetAllocatedBytesForCurrentThread() - appendAllocStart;
+                        appendTime = Stopwatch.GetElapsedTime(appendTimeStart);
+                    }
+
+                    meter?.Mark("append");
+                    pageObserver?.Invoke(new PdfPageMeasurement(
+                        page.Number,
+                        pageAllocated,
+                        pageTime,
+                        textAllocated,
+                        textTime,
+                        normalizeAllocated,
+                        normalizeTime,
+                        appendAllocated,
+                        appendTime,
+                        pageText.Length,
+                        pageTextBytes,
+                        page.Letters.Count,
+                        page.Paths.Count,
+                        page.NumberOfImages,
+                        page.Operations.Count));
+
+                    if (pageBytes > limits.MaxTextBytes)
+                    {
+                        return Limit($"El texto extraído supera {limits.MaxTextBytes / 1024 / 1024} MB.");
+                    }
                 }
             }
+
+            meter?.Mark("pages-end");
 
             if (pagesWithText == 0)
             {
@@ -199,6 +342,14 @@ public static class PdfTextExtractor
             or IndexOutOfRangeException)
         {
             return Fail(exception.Message);
+        }
+        finally
+        {
+            if (document is not null)
+            {
+                document.Dispose();
+                meter?.Mark("close");
+            }
         }
     }
 
