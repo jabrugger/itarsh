@@ -10,7 +10,7 @@ TeleVault descarga. NomiFix organiza. Itarsh encuentra.
 
 Primera versión con correcciones de identidad y uso: el catálogo distingue archivos iguales salvo acentos, recupera archivos que reaparecen, no inventa renombrados por tamaño y fecha, permite recorrer todos los resultados y busca en todas las carpetas por defecto.
 
-Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 2 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. También se completa la interfaz básica: quitar raíces, cancelar escaneos, exclusiones por raíz y resaltado de coincidencias. La suite tiene 171 pruebas.
+Esta iteración suma identidad de archivo de 128 bits en NTFS/ReFS, catalogación de archivos de OneDrive a petición, escaneo por lotes con identidad en la misma pasada, consultas mixtas con FTS y paginación por cursor. El esquema base es ahora una versión 2 compacta con IDs binarios, fechas en ticks UTC y FTS con contenido externo. También se completa la interfaz básica: quitar raíces, cancelar escaneos, exclusiones por raíz y resaltado de coincidencias. La suite tiene 177 pruebas.
 
 ## Requisitos
 
@@ -265,7 +265,20 @@ Medición aislada sobre los mismos 312 EPUB, sin búsquedas concurrentes:
 | Pico privado por documento | 257,8 MB | **149,1–174,8 MB** (−32% a −42%) |
 | Texto | — | SHA-256 idéntico en los 312 |
 
-El PDF depende de `PdfPig`: `page.Text` concentra el 97,4% de las asignaciones medidas en 28 PDF (9,4 GB de 9,6 GB). Ese es el próximo objetivo de extracción; las copias propias del extractor de PDF son marginales.
+El PDF sigue en `PdfPig` 0.1.16 (Apache-2.0). La atribución corregida separa la construcción de la página de la construcción de su texto. Sobre los mismos 28 PDF (6.103 páginas), en una corrida aislada:
+
+| Etapa | Asignaciones | Tiempo |
+| --- | ---: | ---: |
+| Construcción de página (`GetPages`/`GetPage`) | 9.360,7 MB (97,2%) | 11.649 ms |
+| Apertura del documento | 152,4 MB (1,6%) | — |
+| Normalización | 49,2 MB (0,5%) | 52 ms |
+| `page.Text` | 23,1 MB (0,2%) | 158 ms |
+| Acumulación + resultado final | 46,3 MB (0,4%) | 15 ms |
+| Cierre | ~0 | — |
+
+`Page.Text` sólo concatena `Letters`; leer `Letters` directamente produce exactamente el mismo texto y las mismas asignaciones (23,1 MB). `ContentOrderTextExtractor` asigna 64,3 MB y coincide con el texto actual en 100 de 6.103 páginas. `GetWords` asigna 1.212,5 MB y coincide en 91 de 6.103. `ParsingOptions` no ofrece una opción pública para omitir rutas, imágenes o estructuras de página: `ClipPaths` ya está en `false` y `SkipMissingFonts` en `true`. Las asignaciones correlacionan 0,746 con caracteres/letras/operaciones, 0,058 con rutas y −0,159 con imágenes.
+
+La atribución por hilo se validó contra el total del proceso: 9.644,4 MB frente a 9.646,8 MB (0,03% de diferencia). No se aplicó una optimización de producción: el 97,2% del costo está dentro de PdfPig y las alternativas públicas no reducen asignaciones sin cambiar el texto. Un experimento separado con otra biblioteca de extracción de texto requeriría comparar texto, offsets y licencia.
 
 **Versionado**
 
