@@ -259,9 +259,10 @@ Medición aislada sobre los mismos 312 EPUB, sin búsquedas concurrentes:
 
 | Métrica | Antes | Después |
 | --- | ---: | ---: |
-| Asignaciones | 5.226,9 MB | **2.581,9 MB** (−50,6%) |
-| Tiempo de extracción | 5.873 ms | **2.927 ms** (−50,2%) |
-| Pico privado del proceso | 257,8 MB | **149,1 MB** (−42,2%) |
+| Asignaciones | 5.226,9 MB | **2.581,5–2.581,9 MB** (−50,6%) |
+| Tiempo de extracción | 5.873 ms | **2.927–3.001 ms** (−49% a −50%) |
+| Pico WS por documento | 288,0 MB | **179,8–205,6 MB** (−29% a −38%) |
+| Pico privado por documento | 257,8 MB | **149,1–174,8 MB** (−32% a −42%) |
 | Texto | — | SHA-256 idéntico en los 312 |
 
 El PDF depende de `PdfPig`: `page.Text` concentra el 97,4% de las asignaciones medidas en 28 PDF (9,4 GB de 9,6 GB). Ese es el próximo objetivo de extracción; las copias propias del extractor de PDF son marginales.
