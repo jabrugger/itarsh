@@ -303,7 +303,7 @@
                             </DataGridTemplateColumn.CellTemplate>
                         </DataGridTemplateColumn>
                         <DataGridTextColumn Header="Tamaño" Binding="{Binding SizeText}" Width="92" />
-                        <DataGridTextColumn Header="Modificado" Binding="{Binding ModifiedText}" Width="128" />
+                        <DataGridTextColumn Header="Modificado" Binding="{Binding ModifiedText}" Width="136" />
                         <DataGridTextColumn Header="Estado" Binding="{Binding StateText}" Width="124" />
                     </DataGrid.Columns>
                 </DataGrid>

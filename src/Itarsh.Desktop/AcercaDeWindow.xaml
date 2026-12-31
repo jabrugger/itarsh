@@ -40,9 +40,9 @@
                    FontWeight="SemiBold"
                    Margin="0,18,0,0" />
         <TextBlock Margin="0,4,0,0">
-            <Hyperlink NavigateUri="https://ideaworks.com.ar/"
+            <Hyperlink NavigateUri="https://ideaworks.com.ar/software/itarsh/"
                        Foreground="{DynamicResource AccentBrush}"
-                       RequestNavigate="OnRequestNavigate">https://ideaworks.com.ar/</Hyperlink>
+                       RequestNavigate="OnRequestNavigate">ideaworks.com.ar/software/itarsh</Hyperlink>
         </TextBlock>
         <TextBlock Text="Licencia MIT · © 2026 Jorge Andrés Brugger"
                    Margin="0,4,0,0"

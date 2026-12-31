@@ -41,7 +41,8 @@ public sealed class SearchResultItem : ObservableObject
 
     public void SetSnippet(ContentSnippet snippet)
     {
-        _snippetText = snippet.Text;
+        // La celda tiene una sola línea. Se cambia carácter por carácter para no mover los resaltados.
+        _snippetText = snippet.Text.Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ');
         _snippetHighlights = snippet.Highlights;
         OnPropertyChanged(nameof(SnippetText));
         OnPropertyChanged(nameof(SnippetHighlights));

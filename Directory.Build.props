@@ -1,5 +1,10 @@
 <Project>
   <PropertyGroup>
+    <Version>1.0.0-beta.1</Version>
+    <Authors>Jorge Andrés Brugger</Authors>
+    <Company>ideaworks</Company>
+    <Product>Itarsh</Product>
+    <Copyright>© 2026 Jorge Andrés Brugger</Copyright>
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
