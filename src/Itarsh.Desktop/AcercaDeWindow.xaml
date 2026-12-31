@@ -44,6 +44,9 @@
                        Foreground="{DynamicResource AccentBrush}"
                        RequestNavigate="OnRequestNavigate">https://ideaworks.com.ar/</Hyperlink>
         </TextBlock>
+        <TextBlock Text="Licencia MIT · © 2026 Jorge Andrés Brugger"
+                   Margin="0,4,0,0"
+                   Foreground="{DynamicResource MutedBrush}" />
 
         <TextBlock Text="Componentes de terceros"
                    FontWeight="SemiBold"

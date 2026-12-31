@@ -330,6 +330,10 @@ Para una comprobación automatizada: `dotnet test Itarsh.slnx`.
 5. Contratos versionados con NomiFix y observación de salidas de TeleVault.
 6. Comparar SQLite con Firebird usando el banco y una colección grande.
 
+## Licencia
+
+[MIT](LICENSE) © 2026 Jorge Andrés Brugger. Los componentes de terceros conservan sus propias licencias.
+
 ## El nombre
 
 Itarsh significa «encontrar» en tehuelche. El nombre vincula el proyecto con la Patagonia y con su propósito: encontrar y consultar los archivos de una colección, cualquiera sea su origen o ubicación.
