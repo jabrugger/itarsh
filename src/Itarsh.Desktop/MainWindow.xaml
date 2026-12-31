@@ -100,6 +100,16 @@
                         </ContextMenu>
                     </Button.ContextMenu>
                 </Button>
+                <Button Style="{StaticResource GhostButton}"
+                        Click="OnAboutButtonClick"
+                        ToolTip="Acerca de Itarsh"
+                        AutomationProperties.Name="Acerca de Itarsh"
+                        Margin="4,0,0,0"
+                        Padding="12,9">
+                    <TextBlock Text="&#xE946;"
+                               FontFamily="{StaticResource IconFont}"
+                               FontSize="16" />
+                </Button>
             </StackPanel>
         </Grid>
 

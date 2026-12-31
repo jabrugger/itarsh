@@ -30,6 +30,9 @@ public partial class MainWindow : Window
         base.OnClosed(e);
     }
 
+    private void OnAboutButtonClick(object sender, RoutedEventArgs e) =>
+        new AcercaDeWindow { Owner = this }.ShowDialog();
+
     private void OnThemeButtonClick(object sender, RoutedEventArgs e)
     {
         ThemeMenu.PlacementTarget = ThemeButton;
