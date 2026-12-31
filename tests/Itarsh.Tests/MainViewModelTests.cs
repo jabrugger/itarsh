@@ -35,6 +35,25 @@ public sealed class MainViewModelTests
     }
 
     [Fact]
+    public async Task ReloadingRoots_NotifiesTheSelectedRootFilterAgain()
+    {
+        using var catalog = new TempCatalog();
+        await AddScannedRootAsync(catalog, "primera", "alfa.pdf");
+
+        var viewModel = CreateViewModel(catalog);
+        await viewModel.InitializeAsync();
+
+        var notified = new List<string?>();
+        viewModel.PropertyChanged += (_, e) => notified.Add(e.PropertyName);
+
+        // El escaneo vacía y vuelve a llenar la lista; la selección sigue siendo «Todas».
+        await viewModel.ScanSelectedAsync();
+
+        Assert.Contains(nameof(MainViewModel.SelectedRootFilter), notified);
+        viewModel.Dispose();
+    }
+
+    [Fact]
     public async Task RootFilter_RestrictsResultsAndCanReturnToAll()
     {
         using var catalog = new TempCatalog();

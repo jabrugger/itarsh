@@ -624,6 +624,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
             SelectedScanRoot = Roots.FirstOrDefault(root => root.Id == scanRootId) ?? Roots.FirstOrDefault();
             SelectedRootFilter = RootFilters.FirstOrDefault(option => option.RootId == filterRootId) ?? RootFilters[0];
+
+            // La opción nueva puede ser igual a la anterior («Todas las carpetas»): sin este
+            // aviso el combo queda en blanco después de vaciar la lista.
+            OnPropertyChanged(nameof(SelectedRootFilter));
         }
         finally
         {
@@ -762,6 +766,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
                 else if (contentPage.Pending > 0)
                 {
                     StatusMessage = $"Hay {contentPage.Pending:N0} archivo(s) pendientes de indexar; los resultados pueden crecer.";
+                }
+                else if (StatusMessage.StartsWith("Sin coincidencias", StringComparison.Ordinal))
+                {
+                    // El aviso de una consulta anterior no vale para estos resultados.
+                    StatusMessage = "Listo.";
                 }
 
                 // Los resultados ya están enlazados; los fragmentos se cargan
