@@ -623,10 +623,13 @@ public sealed class MainViewModel : ObservableObject, IDisposable
             }
 
             SelectedScanRoot = Roots.FirstOrDefault(root => root.Id == scanRootId) ?? Roots.FirstOrDefault();
-            SelectedRootFilter = RootFilters.FirstOrDefault(option => option.RootId == filterRootId) ?? RootFilters[0];
 
-            // La opción nueva puede ser igual a la anterior («Todas las carpetas»): sin este
-            // aviso el combo queda en blanco después de vaciar la lista.
+            // Al vaciar la lista el combo pierde la selección. Si la opción vuelve a ser la misma
+            // («Todas las carpetas»), WPF no la repone con un solo aviso: primero tiene que ver un cambio.
+            var filter = RootFilters.FirstOrDefault(option => option.RootId == filterRootId) ?? RootFilters[0];
+            _selectedRootFilter = null!;
+            OnPropertyChanged(nameof(SelectedRootFilter));
+            _selectedRootFilter = filter;
             OnPropertyChanged(nameof(SelectedRootFilter));
         }
         finally

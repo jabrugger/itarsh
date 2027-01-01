@@ -43,13 +43,20 @@ public sealed class MainViewModelTests
         var viewModel = CreateViewModel(catalog);
         await viewModel.InitializeAsync();
 
-        var notified = new List<string?>();
-        viewModel.PropertyChanged += (_, e) => notified.Add(e.PropertyName);
+        var seen = new List<string?>();
+        viewModel.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(MainViewModel.SelectedRootFilter))
+            {
+                seen.Add(viewModel.SelectedRootFilter?.Name);
+            }
+        };
 
         // El escaneo vacía y vuelve a llenar la lista; la selección sigue siendo «Todas».
         await viewModel.ScanSelectedAsync();
 
-        Assert.Contains(nameof(MainViewModel.SelectedRootFilter), notified);
+        // El combo tiene que ver un cambio para reponer la selección que perdió.
+        Assert.Equal([null, "Todas las carpetas"], seen);
         viewModel.Dispose();
     }
 
