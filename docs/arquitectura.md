@@ -127,7 +127,20 @@ La atribución por hilo se validó contra el total del proceso: 9.644,4 MB frent
 
 No se aplicó una optimización de producción: el 97,2% del costo está dentro de PdfPig y las alternativas públicas no reducen asignaciones sin cambiar el texto. Un experimento separado con otra biblioteca de extracción de texto requeriría comparar texto, offsets y licencia.
 
+**Separación de líneas en PDF**
+
+`page.Text` no agrega nada entre líneas, así que desde la versión 2 del extractor el texto se arma desde `page.Letters` y se inserta un salto cuando la línea base se corre más de 0,7 veces el tamaño de letra (los subíndices y superíndices se corren menos) o el texto vuelve atrás a la misma altura. No se infieren espacios dentro de una línea. Las mediciones de la tabla anterior son de la versión 1; la colección de 28 PDF no se volvió a medir. Comparación de las dos versiones, en la misma máquina y en Release:
+
+| Corpus | Asignaciones totales | Etapa de texto | Tiempo total |
+| --- | ---: | ---: | ---: |
+| 38 PDF locales (108 páginas) | 371,2 → 371,3 MiB | 0,2 → 0,3 MiB; 12–19 → 17–29 ms | 1,7–2,0 → 1,8–1,9 s |
+| Sintético denso (2.000 páginas, 7,2 M caracteres) | 3.075,4 → 3.076,4 MiB | 13,7 → 13,9 MiB; 205–286 → 422–594 ms | 4,6–5,5 → 4,6–6,2 s |
+
+En los 38 PDF, el texto nuevo es igual al anterior salvo por 1.436 separadores agregados.
+
 **Versionado**
+
+`ContentIndexVersions.ExtractorVersion` cambia cuando cambia el texto que produce un extractor. Al iniciar, el Worker descarta los trabajos de otras versiones y vuelve a encolar los EPUB y PDF; el texto anterior se sigue pudiendo buscar hasta que se reemplaza.
 
 `files.content_version` cambia cuando cambian tamaño o fecha. Un renombrado sin cambio de contenido conserva el texto y el índice. Un archivo modificado elimina inmediatamente el contenido anterior y encola la versión nueva; el Worker verifica de nuevo la versión y el estado de la cola antes de publicar. Un trabajo viejo que termina después de una actualización no publica nada. No se calculan hashes completos de la colección en cada escaneo.
 

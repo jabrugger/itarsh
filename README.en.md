@@ -66,7 +66,7 @@ Set `ITARSH_CATALOG_PATH` to use a different catalog, for example when testing.
 
 ## Known limitations
 
-- **PDF**: no OCR; scanned or encrypted PDFs are not content-indexed. In some PDFs the last word of a line is glued to the first word of the next one, so a word search misses it. Reading order may be wrong with columns or tables.
+- **PDF**: no OCR; scanned or encrypted PDFs are not content-indexed. If a PDF separates the words within a line by position only, without storing the space, they come out glued and a word search misses them. Reading order may be wrong with columns or tables.
 - Contents are indexed for EPUB and PDF only (not DOCX, TXT or others).
 - Scanning is manual: folders are not watched.
 - No preview or thumbnails.

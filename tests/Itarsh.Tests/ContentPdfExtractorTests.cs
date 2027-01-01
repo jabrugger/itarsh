@@ -126,10 +126,54 @@ public sealed class ContentPdfExtractorTests
         Assert.Equal(ContentExtractionStatus.Unavailable, result.Status);
     }
 
+    [Fact]
+    public void SeparatesWordsAcrossLines()
+    {
+        var text = ExtractStream(
+            "BT /F1 12 Tf 72 720 Td (Guia de aves de la costa) Tj " +
+            "0 -14 Td (Cormoranes, gaviotas y petreles.) Tj ET");
+
+        Assert.Equal("Guia de aves de la costa Cormoranes, gaviotas y petreles.", text);
+    }
+
+    [Theory]
+    // Subíndice y superíndice: cambian la línea base sin cambiar de línea.
+    [InlineData("BT /F1 12 Tf 72 720 Td (H) Tj /F1 8 Tf -3 Ts (2) Tj /F1 12 Tf 0 Ts (O) Tj ET", "H2O")]
+    [InlineData("BT /F1 12 Tf 72 720 Td (x) Tj /F1 8 Tf 5 Ts (2) Tj /F1 12 Tf 0 Ts (y) Tj ET", "x2y")]
+    // Kerning e interletrado dentro de una palabra.
+    [InlineData("BT /F1 12 Tf 72 720 Td [(Cor) 60 (mo) -80 (ran)] TJ ET", "Cormoran")]
+    // Una letra capital grande comparte la línea base con el resto.
+    [InlineData("BT /F1 36 Tf 72 720 Td (C) Tj /F1 12 Tf (ormoran) Tj ET", "Cormoran")]
+    // Texto girado 90 grados: la línea avanza en vertical.
+    [InlineData("BT /F1 12 Tf 0 1 -1 0 300 300 Tm (Cormoran) Tj ET", "Cormoran")]
+    [InlineData("BT /F1 12 Tf 0 1 -1 0 300 300 Tm (costa) Tj 0 -14 Td (Cormoran) Tj ET", "costa Cormoran")]
+    // Dos columnas a la misma altura: la segunda empieza más atrás o más abajo.
+    [InlineData("BT /F1 12 Tf 300 720 Td (costa) Tj ET BT /F1 12 Tf 72 720 Td (Cormoran) Tj ET", "costa Cormoran")]
+    public void SeparatesLinesWithoutSplittingWords(string stream, string expected)
+    {
+        Assert.Equal(expected, ExtractStream(stream));
+    }
+
+    private static string ExtractStream(string stream)
+    {
+        using var directory = new TempDirectory();
+        var path = Path.Combine(directory.Path, "lineas.pdf");
+        WritePdfStreams(path, new[] { stream });
+
+        var result = PdfTextExtractor.Extract(path, new ContentLimits(), CancellationToken.None);
+
+        return Assert.IsType<ExtractedContent>(result.Content).Text;
+    }
+
     private static void WritePdf(string path, string? text) =>
         WritePdfPages(path, new[] { text });
 
-    private static void WritePdfPages(string path, string?[] pages)
+    private static void WritePdfPages(string path, string?[] pages) =>
+        WritePdfStreams(path, pages
+            .Select(text => text is null ? string.Empty : $"BT /F1 12 Tf 72 720 Td ({Escape(text)}) Tj ET")
+            .ToArray());
+
+    private static void WritePdfStreams(string path, string[] pages)
     {
         var fontObject = 3 + pages.Length * 2;
         var kids = string.Join(
@@ -148,9 +192,7 @@ public sealed class ContentPdfExtractorTests
                 $"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] " +
                 $"/Resources << /Font << /F1 {fontObject} 0 R >> >> /Contents {contentObject} 0 R >>");
 
-            var stream = pages[index] is null
-                ? string.Empty
-                : $"BT /F1 12 Tf 72 720 Td ({Escape(pages[index]!)}) Tj ET";
+            var stream = pages[index];
             objects.Add(
                 $"<< /Length {Encoding.ASCII.GetByteCount(stream)} >>\nstream\n{stream}\nendstream");
         }

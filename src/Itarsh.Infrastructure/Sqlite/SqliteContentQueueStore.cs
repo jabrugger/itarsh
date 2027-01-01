@@ -50,6 +50,16 @@ public sealed class SqliteContentQueueStore : IContentQueueStore, IContentIndexS
         try
         {
             using var connection = _factory.Open();
+
+            // Los trabajos de un extractor anterior ya no se pueden reclamar y
+            // quedarían contados como pendientes.
+            using (var delete = connection.CreateCommand())
+            {
+                delete.CommandText = "DELETE FROM content_queue WHERE extractor_version <> $extractor;";
+                delete.Add("$extractor", ContentIndexVersions.ExtractorVersion);
+                await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             using var command = connection.CreateCommand();
             command.CommandText = """
                 INSERT OR IGNORE INTO content_queue (

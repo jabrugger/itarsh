@@ -2,6 +2,7 @@ using Itarsh.Core.Content;
 using System.Diagnostics;
 using System.Text;
 using UglyToad.PdfPig;
+using UglyToad.PdfPig.Content;
 using UglyToad.PdfPig.Core;
 using UglyToad.PdfPig.Exceptions;
 
@@ -93,6 +94,7 @@ public static class PdfTextExtractor
 
             meter?.Mark("open");
             var text = new StringBuilder();
+            var lines = new StringBuilder();
             var offsets = new List<int>(document.NumberOfPages);
             var pageBytes = 0L;
             var pagesWithText = 0;
@@ -149,7 +151,7 @@ public static class PdfTextExtractor
                         textTimeStart = Stopwatch.GetTimestamp();
                     }
 
-                    var rawPage = page.Text;
+                    var rawPage = ReadLines(page.Letters, lines);
                     var textAllocated = 0L;
                     var textTime = TimeSpan.Zero;
 
@@ -351,6 +353,76 @@ public static class PdfTextExtractor
                 meter?.Mark("close");
             }
         }
+    }
+
+    /// <summary>
+    /// Concatena las letras como <c>Page.Text</c>, con un salto donde empieza
+    /// otra línea: muchos PDF no guardan un espacio al final de cada una.
+    /// </summary>
+    private static string ReadLines(IReadOnlyList<Letter> letters, StringBuilder builder)
+    {
+        // El mismo buffer sirve para todas las páginas del documento.
+        builder.Clear();
+
+        // Última letra de cuerpo de la línea: los subíndices y superíndices,
+        // más chicos, no la reemplazan y se miden contra ella.
+        Letter? anchor = null;
+        Letter? previous = null;
+
+        for (var index = 0; index < letters.Count; index++)
+        {
+            var letter = letters[index];
+
+            if (anchor is not null && StartsNewLine(anchor, previous!, letter))
+            {
+                builder.Append('\n');
+                anchor = null;
+            }
+
+            builder.Append(letter.Value);
+            previous = letter;
+
+            if (anchor is null || letter.PointSize >= anchor.PointSize * 0.9)
+            {
+                anchor = letter;
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    private static bool StartsNewLine(Letter anchor, Letter previous, Letter letter)
+    {
+        // Dirección de escritura, para que también sirva con texto girado.
+        var x = anchor.EndBaseLine.X - anchor.StartBaseLine.X;
+        var y = anchor.EndBaseLine.Y - anchor.StartBaseLine.Y;
+        var length = Math.Sqrt(x * x + y * y);
+
+        if (length > 0)
+        {
+            x /= length;
+            y /= length;
+        }
+        else
+        {
+            x = 1;
+            y = 0;
+        }
+
+        // La línea base se corrió más que un subíndice o un superíndice.
+        var offset = x * (letter.StartBaseLine.Y - anchor.StartBaseLine.Y)
+            - y * (letter.StartBaseLine.X - anchor.StartBaseLine.X);
+
+        if (Math.Abs(offset) > 0.7 * Math.Min(anchor.PointSize, letter.PointSize))
+        {
+            return true;
+        }
+
+        // Volvió atrás a la misma altura (por ejemplo, otra columna).
+        var advance = x * (letter.StartBaseLine.X - previous.EndBaseLine.X)
+            + y * (letter.StartBaseLine.Y - previous.EndBaseLine.Y);
+
+        return advance < -Math.Max(previous.PointSize, letter.PointSize);
     }
 
     private static string Normalize(string value)
