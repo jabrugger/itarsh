@@ -63,7 +63,7 @@ La variable `ITARSH_CATALOG_PATH` permite usar otro catálogo, por ejemplo para 
 
 ## Límites conocidos
 
-- **PDF**: no hay OCR; los PDF escaneados o cifrados no se indexan por contenido. En algunos PDF, la última palabra de una línea queda pegada a la primera de la siguiente y la búsqueda por palabra no la encuentra. El orden de lectura puede fallar con columnas o tablas.
+- **PDF**: no hay OCR; los PDF escaneados o cifrados no se indexan por contenido. Si un PDF separa las palabras de una línea sólo por posición, sin guardar el espacio, quedan pegadas y la búsqueda por palabra no las encuentra. El orden de lectura puede fallar con columnas o tablas.
 - El contenido sólo se indexa en EPUB y PDF (no en DOCX, TXT ni otros).
 - El escaneo es manual: no se vigilan cambios en las carpetas.
 - No hay vista previa ni miniaturas.

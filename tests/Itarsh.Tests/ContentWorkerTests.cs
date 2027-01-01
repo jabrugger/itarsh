@@ -652,6 +652,42 @@ public sealed class ContentWorkerTests
         Assert.Contains("cola", (await worker.GetStatusAsync()).Error, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public async Task ContentFromAnOlderExtractorIsQueuedAgain()
+    {
+        using var catalog = new TempCatalog();
+        var folder = catalog.CreateFolder("libros");
+        WriteEpub(Path.Combine(folder, "libro.epub"), "texto estable");
+
+        var service = CreateCatalog(catalog);
+        var root = await service.AddRootAsync(folder);
+        await service.ScanAsync(root.Id);
+
+        var queue = new SqliteContentQueueStore(catalog.Factory);
+        await using (var worker = new ContentWorker(
+            queue,
+            new ContentExtractor(),
+            new ContentWorkerOptions { PollInterval = TimeSpan.FromMilliseconds(30) }))
+        {
+            await worker.StartAsync();
+            await WaitUntilAsync(
+                async () => (await queue.GetStatusAsync()).Completed >= 1,
+                TimeSpan.FromSeconds(10));
+        }
+
+        // Deja el catálogo como lo dejó el extractor anterior, con un trabajo
+        // sin terminar que ya nadie puede reclamar.
+        var previous = ContentIndexVersions.ExtractorVersion - 1;
+        Scalar(catalog.Factory, $"UPDATE file_content SET extractor_version = {previous}; SELECT 0;");
+        Scalar(catalog.Factory, $"UPDATE content_queue SET extractor_version = {previous}, state = 'pending'; SELECT 0;");
+
+        await queue.BackfillAsync();
+
+        Assert.Equal(1, (await queue.GetStatusAsync()).Pending);
+        var job = Assert.IsType<ContentQueueJob>(await queue.ClaimNextAsync());
+        Assert.Equal(ContentIndexVersions.ExtractorVersion, job.ExtractorVersion);
+    }
+
     private static CatalogService CreateCatalog(TempCatalog catalog) => new(
         catalog.Store,
         new FileSystemEnumerator(new WindowsFileIdentityReader()),

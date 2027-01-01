@@ -2,7 +2,7 @@ namespace Itarsh.Core.Content;
 
 public static class ContentIndexVersions
 {
-    public const int ExtractorVersion = 1;
+    public const int ExtractorVersion = 2;
     public const int StorageVersion = 1;
     public const string Codec = "brotli-q5";
 }
